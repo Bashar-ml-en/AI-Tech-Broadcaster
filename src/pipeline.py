@@ -91,6 +91,17 @@ logging.basicConfig(
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 DIRECTOR_MODEL = os.getenv("DIRECTOR_MODEL", "gemini-3.8-flash")
+
+# Appended to every scriptwriter prompt. Credibility is the product.
+NEWSROOM_INTEGRITY_RULES = """
+
+NEWSROOM INTEGRITY RULES (override everything above):
+- You are the Era of AI news desk. Report in the third person ("OpenAI released...").
+- NEVER speak as, quote as, or impersonate any real person (CEOs, founders, researchers).
+- NEVER greet as a company representative ("Hi everyone, X here at Y" is forbidden).
+- Every number you write must appear verbatim in CONTENT. Never invent benchmarks, percentages, or speedups.
+- No hype words the source does not support ("revolutionary", "breaks every benchmark", "SOTA") .
+"""
 STAGING_DIR = root_dir / "storage" / "staging"
 STAGING_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -675,7 +686,7 @@ STRICT RULES:
 5. Core Hook: The scaling or memory bottleneck in previous systems that this breakthrough solves.
 6. Technical Mechanism: Concrete explanation of internal mechanics (e.g. KV cache, MoE routing, tensor parallelism, FP8 quantization).
 7. Engineering Implication: Serving footprint, VRAM requirements, or framework deployment.
-8. Benchmark: Concrete measured numbers or baseline deltas.
+8. Benchmark: Numbers copied exactly from CONTENT. If CONTENT has no numbers, state the capability without numbers.
 9. Forward Question: An architectural tradeoff question driving comments from software engineers.
 
 Respond with ONLY a valid JSON object matching this schema:
@@ -684,7 +695,7 @@ Respond with ONLY a valid JSON object matching this schema:
   "core_hook": "Architectural problem and thesis statement (1-2 sentences)",
   "technical_mechanism": "Internal mechanism and algorithmic leap (1-2 sentences)",
   "engineering_implication": "Serving footprint, VRAM requirements, and framework integration",
-  "benchmark_or_proof": "Measured benchmark delta or hardware throughput numbers",
+  "benchmark_or_proof": "Measured numbers from CONTENT only, or concrete capability if none",
   "forward_question": "Architectural tradeoff question driving technical comments"
 }}
 """
@@ -703,7 +714,7 @@ STRICT RULES:
 4. Core Hook: Breaking signal sentence.
 5. Technical Mechanism: Single sentence takeaway on the mechanism.
 6. Engineering Implication: Immediate developer impact.
-7. Benchmark: Key metric or speedup.
+7. Benchmark: A metric copied exactly from CONTENT, or the key capability if no metric is published.
 8. Forward Question: An interactive A/B poll question (e.g. "Will you test this today? [A] Yes [B] No").
 
 Respond with ONLY a valid JSON object matching this schema:
@@ -712,7 +723,7 @@ Respond with ONLY a valid JSON object matching this schema:
   "core_hook": "Urgent 24-hour flash signal statement",
   "technical_mechanism": "Single sentence takeaway on the mechanism",
   "engineering_implication": "Immediate developer impact",
-  "benchmark_or_proof": "Key metric or speedup",
+  "benchmark_or_proof": "Metric from CONTENT, or key capability if none",
   "forward_question": "Interactive A/B poll question"
 }}
 """
@@ -728,11 +739,11 @@ STRICT RULES:
 1. STRICTLY under 85 words total across all 6 fields.
 2. Written for the ear: spoken-word pacing, urgent rhythm, zero throat-clearing (never say 'Today' or 'In this video').
 3. Sound-off hook: The first beat MUST be visual/text readable in 1.5 seconds.
-4. Title: High-energy, viral headline (e.g., "[Topic] Just Broke Every AI Benchmark").
+4. Title: High-energy headline that is literally true for this update (no exaggeration beyond CONTENT).
 5. Core Hook: 1.5s visual hook that immediately stops the scroll.
 6. Technical Mechanism: Spoken explanation of why this leap matters in plain, powerful developer terms.
 7. Engineering Implication: What developers can build or automate with this today.
-8. Benchmark: Shocking stat or speedup number.
+8. Benchmark: The most striking number that appears verbatim in CONTENT; if none exists, the most concrete capability claim.
 9. Forward Question: Polarizing question for short-form comment debates.
 
 Respond with ONLY a valid JSON object matching this schema:
@@ -741,7 +752,7 @@ Respond with ONLY a valid JSON object matching this schema:
   "core_hook": "Explosive 1.5s visual hook readable without sound",
   "technical_mechanism": "Spoken-word punchy explanation of the breakthrough",
   "engineering_implication": "What this immediately changes for software developers today",
-  "benchmark_or_proof": "Shocking benchmark stat or speedup metric",
+  "benchmark_or_proof": "Benchmark stat copied from CONTENT, or concrete capability if none",
   "forward_question": "Polarizing short-form comment debate question"
 }}
 """
@@ -750,31 +761,11 @@ Respond with ONLY a valid JSON object matching this schema:
         rules_text = "\n".join(f"- {d}" for d in learned_directives[:4])
         prompt += f"\n\nLEARNED AUDIENCE REACH DIRECTIVES (Avoid past drop-off mistakes):\n{rules_text}\n"
 
-    # Detect company CEO persona from raw headline & URL so the script is spoken in first person by the CEO
+    # Newsroom voice: the brand reports ON the labs; it never speaks AS a real person.
     from src.persona_manager import detect_persona
     persona = detect_persona(headline, candidate.get("url", ""))
-    ceo_name = persona.get("name", "Sundar Pichai")
-    ceo_title = persona.get("title", "CEO, Google & Alphabet")
-    company_name = persona.get("lab", "Google")
-    ceo_greeting = persona.get("intro_greeting", f"Hi everyone, {ceo_name} here at {company_name}.")
-
-    ceo_prompt = (
-        f"You are {ceo_name} ({ceo_title}). You are speaking directly to developers and viewers on camera in first person "
-        f"('{ceo_greeting} Today we are announcing...').\n"
-        f"Write a punchy, authentic, conversational first-person keynote script for this update:\n"
-        f"Headline: {headline}\n"
-        f"Details: {raw_content[:1200]}\n\n"
-        f"STRICT RULES:\n"
-        f"1. Speak in first person as {ceo_name} ('I', 'we at {company_name}', 'our engineering team').\n"
-        f"2. NEVER use generic filler like 'Stop writing single-pass prompts' or 'Shuts Down Legacy Benchmarks'.\n"
-        f"3. Explain clearly what the update is, how it works, and why it matters.\n"
-        f"Respond with ONLY valid JSON matching:\n"
-        f'{{"title": "Clean 6-10 word headline", "core_hook": "First-person opening sentence by {ceo_name}", '
-        f'"technical_mechanism": "First-person explanation of how our architecture works", '
-        f'"engineering_implication": "What developers and users can do with this today", '
-        f'"benchmark_or_proof": "Specific metric or capability from the update", '
-        f'"forward_question": "Engaging question from {ceo_name} to the audience"}}'
-    )
+    company_name = persona.get("lab", "the lab")
+    prompt += NEWSROOM_INTEGRITY_RULES
 
     if GEMINI_API_KEY and "YOUR_GEMINI" not in GEMINI_API_KEY:
         try:
@@ -788,7 +779,7 @@ Respond with ONLY a valid JSON object matching this schema:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
 
             payload = {
-                "contents": [{"parts": [{"text": ceo_prompt}]}],
+                "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": gen_cfg
             }
             with httpx.Client(timeout=45.0) as client:
@@ -810,8 +801,8 @@ Respond with ONLY a valid JSON object matching this schema:
                         "model": "openai",
                         "response_format": {"type": "json_object"},
                         "messages": [
-                            {"role": "system", "content": f"You are {ceo_name}, {ceo_title}. Output strictly valid JSON."},
-                            {"role": "user", "content": ceo_prompt},
+                            {"role": "system", "content": "You are the Era of AI news desk. You report on AI labs in the third person. Output strictly valid JSON."},
+                            {"role": "user", "content": prompt},
                         ],
                     },
                 )
@@ -825,45 +816,36 @@ Respond with ONLY a valid JSON object matching this schema:
         except Exception as e:
             logger.debug("Zero-key LLM scriptwriter fallback: %s", e)
 
-    # Tier 3: Grounded First-Person Executive Script extracted from actual article sentences (zero boilerplate)
+    # Tier 3: Grounded newsroom script built only from the article's own sentences.
     clean_title = " ".join(headline.split()[:10]).rstrip(".,;:")
     sentences = [
         s.strip()
         for s in re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", raw_content or ""))
         if len(s.strip()) > 35 and not s.strip().lower().startswith("http")
     ]
-    s1 = sentences[0] if len(sentences) > 0 else f"At {company_name}, we are advancing {clean_title} with new production capabilities."
-    s2 = sentences[1] if len(sentences) > 1 else f"Our engineering team designed this release to deliver faster reasoning, lower latency, and higher reliability for developers."
-    metric_match = re.search(r"\b(\d+(?:\.\d+)?%\s*(?:accuracy|improvement|reduction|latency|gain|speedup|throughput)?)\b", raw_content or "", re.IGNORECASE)
-    proof_text = f"Verified benchmark gain of {metric_match.group(1)} across production evaluations." if metric_match else f"Verified state-of-the-art performance across {company_name} production evaluations."
+    s1 = sentences[0] if len(sentences) > 0 else f"{company_name} has published an update: {clean_title}."
+    s2 = sentences[1] if len(sentences) > 1 else "Full technical details are in the official announcement."
+    metric_match = re.search(r"\b(\d+(?:\.\d+)?%\s*(?:accuracy|improvement|reduction|latency|gain|speedup|throughput)?)", raw_content or "", re.IGNORECASE)
+    # Only quote a metric that literally appears in the source; never assert unverified SOTA claims.
+    proof_text = f"The announcement reports {metric_match.group(1).strip()}." if metric_match else "No benchmark numbers were published in the announcement."
 
     if fmt in ["post", "posts", "carousel"]:
-        return {
-            "title": clean_title,
-            "core_hook": f"{ceo_greeting} Today we are sharing our technical deep dive on {clean_title}.",
-            "technical_mechanism": s1,
-            "engineering_implication": s2,
-            "benchmark_or_proof": proof_text,
-            "forward_question": f"What will you build with {company_name}'s latest architecture?"
-        }
+        hook = f"{company_name} just published: {clean_title}. Here is how it works."
+        question = "Which part of this would you use first?"
     elif fmt in ["story", "stories"]:
-        return {
-            "title": clean_title,
-            "core_hook": f"{ceo_greeting} {clean_title} is officially live.",
-            "technical_mechanism": s1,
-            "engineering_implication": s2,
-            "benchmark_or_proof": proof_text,
-            "forward_question": f"Are you deploying this {company_name} update today?"
-        }
+        hook = f"New from {company_name}: {clean_title}."
+        question = "Will you try this? [A] Yes [B] Not yet"
     else:
-        return {
-            "title": clean_title,
-            "core_hook": f"{ceo_greeting} Today I want to walk you through {clean_title}.",
-            "technical_mechanism": s1,
-            "engineering_implication": s2,
-            "benchmark_or_proof": proof_text,
-            "forward_question": f"Let us know how you're using this new {company_name} release in your stack."
-        }
+        hook = f"{company_name} just shipped {clean_title}."
+        question = "Useful or overhyped? Tell us below."
+    return {
+        "title": clean_title,
+        "core_hook": hook,
+        "technical_mechanism": s1,
+        "engineering_implication": s2,
+        "benchmark_or_proof": proof_text,
+        "forward_question": question,
+    }
 
 
 produce_canonical_script = generate_canonical_script
@@ -1054,6 +1036,9 @@ def route_format_briefs(
         "source_url": url,
         "hook_narration": hook,
         "body_narration": body_combined,
+        "technical_mechanism": mechanism,
+        "engineering_implication": implication,
+        "proof_text": proof,
         "call_to_action": question,
         "platform_captions": {
             "short_form": (
@@ -1062,13 +1047,13 @@ def route_format_briefs(
                 f"💡 {hook}\n\n"
                 f"[•] **Architecture Leap:**\n{mechanism}\n\n"
                 f"[+] **Systems & Engineering:**\n{implication}\n\n"
-                f"[*] **Verified SOTA Metric:**\n{proof}\n\n"
+                f"[*] **By the numbers (from the source):**\n{proof}\n\n"
                 f"💬 **Engineering Debate:**\n{question}\n\n"
                 f"🔗 Source: {url}\n"
                 f"Join @Eraof_Ai on Telegram for daily deep AI engineering breakdowns.\n\n"
                 f"#AIArchitecture #DeepLearning #SystemDesign #SoftwareEngineering #MachineLearning #EraOfAI"
             ),
-            "microblog": f"{title}: {hook} SOTA: {proof}. Source: {url}"
+            "microblog": f"{title}: {hook} Source: {url}"
         }
     }
     
@@ -1077,7 +1062,9 @@ def route_format_briefs(
         "title": title,
         "source_url": url,
         "hook_narration": hook,
-        "body_narration": f"{mechanism} {implication} In verified benchmark evaluations: {proof}.",
+        "body_narration": f"{mechanism} {implication}",
+        "on_screen_points": [mechanism, implication],
+        "proof_text": proof,
         "call_to_action": question,
         "platform_captions": {
             "short_form": (
@@ -1085,7 +1072,9 @@ def route_format_briefs(
                 f"**{title}**\n\n"
                 f"⚡ {hook}\n\n"
                 f"🔥 {mechanism}\n"
-                f"🚀 SWE-bench & SOTA numbers: {proof}\n\n"
+                f"📊 {proof}\n\n"
+                f"🔗 Source: {url}\n"
+                f"AI-generated video. Facts from the official announcement.\n\n"
                 f"💬 {question}\n\n"
                 f"Follow @Eraof_Ai for 30-second AI developer breakthroughs daily!\n\n"
                 f"#AI #Reels #TechReels #Coding #AItools #Developers #EraOfAI #Shorts"
@@ -1100,6 +1089,9 @@ def route_format_briefs(
         "source_url": url,
         "hook_narration": hook,
         "body_narration": f"{mechanism} {implication}",
+        "technical_mechanism": mechanism,
+        "engineering_implication": implication,
+        "proof_text": proof,
         "call_to_action": question,
         "platform_captions": {
             "short_form": (

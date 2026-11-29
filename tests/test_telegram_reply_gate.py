@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+import pytest
 
 from src.community_engine import ensure_community_schema, get_reply_edit_lessons
 from src.telegram_reply_gate import (
@@ -28,6 +29,12 @@ from src.telegram_reply_gate import (
     handle_reply_edit_message,
     send_pending_reply_cards,
 )
+
+
+@pytest.fixture(autouse=True)
+def _telegram_admin_allowlist(monkeypatch):
+    """Callbacks/edits in these tests come from the operator chats used below."""
+    monkeypatch.setenv("TELEGRAM_ADMIN_IDS", "999000111,1")
 
 
 def _seed_inbox(db_path: Path, rows: list[dict]) -> list[int]:

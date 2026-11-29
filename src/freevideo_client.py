@@ -68,44 +68,7 @@ _NEGATION_WORDS_RE = re.compile(
 )
 
 # Visual wardrobe/stage presets per CEO persona (unmarked & unbranded per visual fault guards 1 & 4).
-_PERSONA_VISUAL_LOOKS: Dict[str, str] = {
-    "jensen_huang": (
-        "charismatic technology executive in his early 60s with silver-grey hair, "
-        "wearing a smooth unmarked black matte leather jacket over a plain dark charcoal crew-neck shirt"
-    ),
-    "sundar_pichai": (
-        "composed technology executive in his early 50s with short dark hair, light stubble, and thin dark-rimmed glasses, "
-        "wearing a plain unmarked navy blazer over a smooth white crew-neck shirt"
-    ),
-    "sam_altman": (
-        "focused technology founder in his late 30s with short light brown hair, "
-        "wearing a plain unmarked slate-grey knit sweater over a smooth light tee"
-    ),
-    "demis_hassabis": (
-        "articulate British research executive in his late 40s with short dark hair, "
-        "wearing a plain unmarked charcoal tailored jacket over a smooth dark navy collared shirt"
-    ),
-    "dario_amodei": (
-        "thoughtful technology executive in his early 40s with curly dark hair, "
-        "wearing a plain unmarked dark slate button-down shirt"
-    ),
-    "mark_zuckerberg": (
-        "energetic technology founder in his early 40s with short curly light brown hair, "
-        "wearing a plain unmarked dark charcoal crewneck t-shirt"
-    ),
-    "liang_wenfeng": (
-        "analytical technology founder in his early 40s with short black hair and slim glasses, "
-        "wearing a plain unmarked dark navy jacket over a smooth white shirt"
-    ),
-    "elon_musk": (
-        "direct technology founder in his early 50s with short brown hair, "
-        "wearing a plain unmarked black tailored blazer over a smooth black t-shirt"
-    ),
-    "satya_nadella": (
-        "calm technology executive in his late 50s with glasses and shaved head, "
-        "wearing a plain unmarked midnight-blue blazer over a smooth charcoal shirt"
-    ),
-}
+# (Real-person visual-look table removed by policy: FreeVideo renders abstract b-roll only.)
 
 
 class FreeVideoApiError(Exception):
@@ -585,155 +548,6 @@ def _split_dialogue_across_shots(brief: Dict[str, Any], windows: List[Tuple[floa
     return lines
 
 
-def build_freevideo_ceo_prompt(
-    brief: Dict[str, Any],
-    persona: Dict[str, Any],
-    has_audio_ref: bool = False,
-    seconds: int = 6,
-) -> str:
-    """
-    Build a FreeVideo-compliant 6-section audiovisual prompt for a CEO presenter clip.
-
-    Enforces:
-    - Exact 6-section order: `subject_definitions:`, `summary:`, `retention_analysis:`,
-      `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`.
-    - 2-4 second `[Shot N]` cuts with strictly increasing `MM:SS.mmm` timestamps.
-    - ~2 words/sec English dialogue pacing inside `<d>[English] ...</d>`.
-    - Positive-only language (strips `no`, `not`, `never`, `without`, etc.).
-    - All 5 FreeVideo visual fault guards:
-      1. Plain unmarked props and apparel (prevents stray lettering).
-      2. Medium shot and close-up framing (keeps facial detail crisp).
-      3. Bold large high-contrast display elements (avoids unreadable micro-text).
-      4. Neutral unbranded hardware and stage props (avoids third-party marks).
-      5. Explicit `<Audio 1>` voice-timbre citation with visible mouth when `has_audio_ref=True`.
-    """
-    ceo_id = str(persona.get("id") or "sundar_pichai").strip().lower()
-    ceo_name = _sanitize_positive_text(str(persona.get("name") or "Tech Executive"))
-    style = _sanitize_positive_text(str(brief.get("style") or "keynote")).lower()
-    headline = _sanitize_positive_text(
-        str(brief.get("title") or brief.get("headline") or "AI engineering breakthrough")
-    )
-
-    visual_look = _sanitize_positive_text(
-        _PERSONA_VISUAL_LOOKS.get(
-            ceo_id,
-            f"confident technology executive {ceo_name}, wearing a plain unmarked dark blazer over a smooth crew-neck shirt",
-        )
-    )
-    voice_design = _sanitize_positive_text(
-        str((persona.get("voice_profile") or {}).get("gemini_voice_design") or "")
-        or "clear, warm executive baritone voice with measured studio cadence"
-    )
-
-    style_lighting = {
-        "cyberpunk": "cool cyan rim light and deep cobalt architectural backlight",
-        "minimalist": "crisp soft diffused white studio key light against pale matte stone panels",
-        "news_desk": "balanced broadcast key lighting and deep midnight-blue studio backdrop",
-    }.get(style, "warm golden keynote spotlight and clean dark architectural backdrop")
-
-    target_seconds = int(brief.get("seconds") or seconds or 6)
-    windows = _plan_shot_windows(target_seconds)
-    spoken_lines = _split_dialogue_across_shots(brief, windows)
-    shot_refs = ", ".join(f"[Shot {i}]" for i in range(1, len(windows) + 1))
-
-    # Section 1: subject_definitions
-    subject_lines = [
-        f"<Subject 1> is the first reference picture: {visual_look}. "
-        f"<Subject 1> keeps identical facial features, hairstyle, and plain unmarked attire in every cut."
-    ]
-    if has_audio_ref:
-        subject_lines.append(
-            f"<Audio 1> is the voice-timbre reference for <Subject 1> (S1), {voice_design}."
-        )
-    subject_section = "subject_definitions:\n" + "\n".join(subject_lines)
-
-    # Section 2: summary
-    task_tag = "[reference generation + audio reference]" if has_audio_ref else "[reference generation]"
-    summary_section = (
-        "summary:\n"
-        f"{task_tag} Live-action broadcast keynote footage, {style_lighting}, shallow depth of field, "
-        f"sharp studio photography. <Subject 1> delivers a concise executive briefing on {headline} "
-        "in front of plain unmarked studio panels and a neutral unbranded brushed-metal lectern."
-    )
-
-    # Section 3: retention_analysis (strictly omits (S1) per FreeVideo rule 6)
-    retention_lines = [
-        f"<Subject 1> (appears in {shot_refs}): fully_preserved - face, hair, expression, plain unmarked attire, studio posture."
-    ]
-    if has_audio_ref:
-        retention_lines.append(
-            "<Audio 1>: reference - target preserves the vocal timbre and studio delivery cadence for <Subject 1>."
-        )
-    retention_section = "retention_analysis:\n" + "\n".join(retention_lines)
-
-    # Section 4: detailed_description (2-4s cuts, medium/close-up framing, unmarked props)
-    shot_templates = [
-        (
-            "Medium shot at eye level, locked-off tripod camera with framing steady on center stage",
-            "stands centered behind a neutral unbranded matte slate lectern with a smooth unmarked top surface, facing directly into the lens with open composed hand gestures",
-        ),
-        (
-            "Medium close-up from a slight front-right angle, camera glides in with small amplitude at slow speed",
-            "remains centered in sharp focus, face and mouth clearly visible, plain unmarked blazer catching soft key light while blank architectural panels glow softly behind",
-        ),
-        (
-            "Close-up framing head and shoulders at eye level, steady tripod shot with shallow background blur",
-            "leans slightly forward with confident eye contact, relaxed expressive brow, smooth unmarked background surface and large bold high-contrast architectural light bar behind",
-        ),
-    ]
-
-    detailed_lines: List[str] = []
-    for idx, ((start_sec, _end_sec), spoken) in enumerate(zip(windows, spoken_lines), start=1):
-        cam_desc, action_desc = shot_templates[(idx - 1) % len(shot_templates)]
-        prefix = f"[Shot {idx}]" if idx == 1 else f"[Shot {idx}] At {_format_timestamp(start_sec)},"
-        audio_clause = (
-            " Using the vocal timbre and natural cadence of <Audio 1>,"
-            if has_audio_ref
-            else ""
-        )
-        speaker_tag = "<Subject 1> (S1)" if idx == 1 else "<Subject 1> (S1)"
-        shot_line = (
-            f"{prefix} {cam_desc}. <Subject 1> {action_desc} under {style_lighting}.{audio_clause} "
-            f"{speaker_tag} speaks clearly with mouth fully visible: <d>[English] {spoken}</d> "
-            "As the final syllable finishes, lips close smoothly and stay resting together. "
-            "<Subject 1> is the sole speaker in this shot; the broadcast frame stays clean and free of stray markings."
-        )
-        detailed_lines.append(shot_line)
-    detailed_section = "detailed_description:\n" + "\n".join(detailed_lines)
-
-    # Section 5: overall_soundscape
-    soundscape_section = (
-        "overall_soundscape:\n"
-        "Warm broadcast studio room tone, crisp lapel microphone voice capture, subtle natural breaths between phrases."
-    )
-
-    # Section 6: non_diegetic_music (N/A per FreeVideo multi-shot sound continuity rule)
-    music_section = "non_diegetic_music:\nN/A"
-
-    full_prompt = "\n\n".join(
-        [
-            subject_section,
-            summary_section,
-            retention_section,
-            detailed_section,
-            soundscape_section,
-            music_section,
-        ]
-    )
-
-    # Final safety pass ensuring zero negation tokens anywhere in the assembled prompt.
-    safe_lines = []
-    for line in full_prompt.splitlines():
-        if not line.strip():
-            safe_lines.append("")
-            continue
-        cleaned_line = _NEGATION_WORDS_RE.sub("", line)
-        cleaned_line = re.sub(r"\s+([,.;:!?])", r"\1", cleaned_line)
-        cleaned_line = re.sub(r"\s{2,}", " ", cleaned_line).strip()
-        safe_lines.append(cleaned_line)
-    return "\n".join(safe_lines)
-
-
 def _build_broll_prompt(text: str, seconds: int = 6) -> str:
     """Ensure direct string B-roll prompts obey positive-only & unmarked-prop guards."""
     cleaned = _sanitize_positive_text(text)
@@ -784,13 +598,13 @@ def generate_freevideo_clip(
         return False
 
     has_audio = bool(ref_audio and Path(ref_audio).is_file())
+    if ref_image is not None or has_audio:
+        # Policy: never animate a still image or lip-sync narration (talking-head deepfakes).
+        logger.warning("[FreeVideo] Refusing reference image/audio: only abstract b-roll is allowed.")
+        return False
     if isinstance(prompt_or_brief, dict):
-        prompt_text = build_freevideo_ceo_prompt(
-            brief=prompt_or_brief,
-            persona=persona or {},
-            has_audio_ref=has_audio,
-            seconds=seconds,
-        )
+        headline = str(prompt_or_brief.get("title") or prompt_or_brief.get("headline") or "AI technology")
+        prompt_text = _build_broll_prompt(headline, seconds=seconds)
     else:
         prompt_text = _build_broll_prompt(str(prompt_or_brief), seconds=seconds)
 

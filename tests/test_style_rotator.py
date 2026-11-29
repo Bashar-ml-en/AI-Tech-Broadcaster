@@ -317,11 +317,16 @@ def test_bandit_activates_on_real_metrics_and_respects_explore_floor(tmp_path):
 def test_story_slides_zero_fake_percentages_safe_zones_and_all_styles(monkeypatch, tmp_path):
     monkeypatch.setattr("src.carousel_generator.STAGING_DIR", tmp_path)
 
+    import threading
+
     captured_calls = []
     orig_text = ImageDraw.ImageDraw.text
+    test_thread = threading.get_ident()
 
     def spy_text(self, xy, text, *args, **kwargs):
-        captured_calls.append((xy, str(text)))
+        # Only record draws from this test's thread; background cycles from other tests must not leak in.
+        if threading.get_ident() == test_thread:
+            captured_calls.append((xy, str(text)))
         return orig_text(self, xy, text, *args, **kwargs)
 
     monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy_text)
@@ -350,8 +355,8 @@ def test_story_slides_zero_fake_percentages_safe_zones_and_all_styles(monkeypatc
             assert banned not in joined, f"Fabricated percentage {banned!r} found in story ({style})"
 
         # Clean un-voted interactive poll slots present
-        assert any("Architectural Paradigm Shift" in t for t in all_drawn_texts)
-        assert any("Incremental Benchmark Gain" in t for t in all_drawn_texts)
+        assert any("Game changer" in t for t in all_drawn_texts)
+        assert any("Not convinced yet" in t for t in all_drawn_texts)
 
         # STRICT IG/TikTok Story safe zones: ALL text y inside [260, 1580]
         for (x, y), txt in captured_calls:

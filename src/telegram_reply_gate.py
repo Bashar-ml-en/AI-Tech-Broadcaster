@@ -51,6 +51,37 @@ def _get_admin_chat_id(override: Optional[str] = None) -> str:
     return (raw or "").strip()
 
 
+def get_telegram_admin_ids() -> frozenset:
+    """
+    Allowlisted Telegram user/chat IDs (strings) permitted to run bot commands, submit URLs
+    and press approval buttons. Read from TELEGRAM_ADMIN_IDS (comma-separated), defaulting
+    to TELEGRAM_CHAT_ID. Empty set means nobody is authorised (fail closed).
+    """
+    raw = os.getenv("TELEGRAM_ADMIN_IDS", "").strip() or os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+
+def is_telegram_admin(update_obj: Dict[str, Any]) -> bool:
+    """
+    True when a Telegram `message` or `callback_query` object comes from an allowlisted
+    sender (`from.id`) or was sent in an allowlisted chat (`chat.id`, e.g. a private
+    admin group). Anything else, including updates with no IDs, is rejected.
+    """
+    if not isinstance(update_obj, dict):
+        return False
+    admin_ids = get_telegram_admin_ids()
+    if not admin_ids:
+        logger.warning("[telegram_reply_gate] TELEGRAM_ADMIN_IDS/TELEGRAM_CHAT_ID unset: rejecting all Telegram actions.")
+        return False
+    from_id = (update_obj.get("from") or {}).get("id")
+    chat = update_obj.get("chat")
+    if chat is None:
+        chat = (update_obj.get("message") or {}).get("chat")
+    chat_id = (chat or {}).get("id")
+    candidates = {str(v).strip() for v in (from_id, chat_id) if v is not None}
+    return bool(candidates & admin_ids)
+
+
 @contextmanager
 def _http_client(
     client: Optional[httpx.Client] = None, timeout: float = 15.0
@@ -329,6 +360,15 @@ def handle_reply_callback(
     except ValueError:
         return {"ok": False, "handled": False, "error": "INVALID_INBOX_ID"}
 
+    if not is_telegram_admin(callback_query):
+        logger.warning(
+            "[telegram_reply_gate] Rejected %s for inbox #%s from non-admin user=%s chat=%s",
+            data, inbox_id,
+            (callback_query.get("from") or {}).get("id"),
+            ((callback_query.get("message") or {}).get("chat") or {}).get("id"),
+        )
+        return {"ok": False, "handled": True, "action": action, "inbox_id": inbox_id, "error": "UNAUTHORIZED"}
+
     query_id = callback_query.get("id")
     msg_obj = callback_query.get("message") or {}
     chat_id = (msg_obj.get("chat") or {}).get("id")
@@ -589,6 +629,13 @@ def handle_reply_edit_message(
         return None
     replied_msg_id = reply_to.get("message_id")
     if replied_msg_id is None:
+        return None
+
+    if not is_telegram_admin(message):
+        logger.warning(
+            "[telegram_reply_gate] Ignored reply-edit message from non-admin user=%s chat=%s",
+            (message.get("from") or {}).get("id"), (message.get("chat") or {}).get("id"),
+        )
         return None
 
     resolved_db = ensure_community_schema(db_path)

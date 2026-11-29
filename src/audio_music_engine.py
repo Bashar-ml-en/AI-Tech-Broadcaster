@@ -126,7 +126,7 @@ def get_trending_music_track(
       -> trending_cyber_keynote_energy.mp3 (128 BPM: Driving electro keynote)
     - Modern tech house groove, Mark Zuckerberg, Dario Amodei:
       -> trending_silicon_future_groove.mp3 (124 BPM)
-    - Major model leaps, Sundar Pichai, Demis Hassabis, Satya Nadella:
+    - Major model leaps from Google, DeepMind, Microsoft:
       -> trending_synthwave_momentum.mp3 (115 BPM)
     - Deep architecture deep-dives or late night tech stories:
       -> trending_lofi_cyber_chill.mp3 (92 BPM)
@@ -141,22 +141,22 @@ def get_trending_music_track(
             return candidate
 
     # Persona-specific acoustic energy mapping
-    if pid in ("jensen_huang", "liang_wenfeng"):
+    if pid in ("nvidia", "deepseek", "jensen_huang", "liang_wenfeng"):
         candidate = MUSIC_DIR / "trending_malaysia_tech_phonk.mp3"
         if candidate.exists():
             return candidate
 
-    if pid in ("sam_altman", "elon_musk"):
+    if pid in ("openai", "xai", "sam_altman", "elon_musk"):
         candidate = MUSIC_DIR / "trending_cyber_keynote_energy.mp3"
         if candidate.exists():
             return candidate
 
-    if pid in ("mark_zuckerberg", "dario_amodei"):
+    if pid in ("meta", "anthropic", "mark_zuckerberg", "dario_amodei"):
         candidate = MUSIC_DIR / "trending_silicon_future_groove.mp3"
         if candidate.exists():
             return candidate
 
-    if pid in ("sundar_pichai", "demis_hassabis", "satya_nadella"):
+    if pid in ("google", "deepmind", "microsoft", "sundar_pichai", "demis_hassabis", "satya_nadella"):
         candidate = MUSIC_DIR / "trending_synthwave_momentum.mp3"
         if candidate.exists():
             return candidate
@@ -210,7 +210,7 @@ def mix_voiceover_with_music(
     fade_out_start = max(0.5, duration - 0.8)
 
     logger.info(
-        "Mixing CEO voiceover (%s, %.1fs) with trending beat '%s' at volume %.2f...",
+        "Mixing narrator voiceover (%s, %.1fs) with trending beat '%s' at volume %.2f...",
         voiceover_path.name, duration, music_path.name, music_volume
     )
 

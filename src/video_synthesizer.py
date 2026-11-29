@@ -1,12 +1,10 @@
 """
-High-Production 9:16 Full HD (1080x1920 @ 30fps) CEO Character Presenter Video Engine
-Generates executive-hosted short-form video clips (Reels, TikTok, Shorts) where the
-CEO/Founder of the company behind the update (Sundar Pichai for Google, Sam Altman for OpenAI,
-Jensen Huang for NVIDIA, Demis Hassabis for DeepMind, Dario Amodei for Anthropic,
-Mark Zuckerberg for Meta, Liang Wenfeng for DeepSeek, Elon Musk for xAI, Satya Nadella for Microsoft)
-appears on stage, speaks in first person with a matched vocal timbre/accent profile, and
-animates at 30fps with audio-synchronized jaw/mouth articulation, head motion, dynamic
-multi-scene holographic graphics, and word-by-word highlighted kinetic subtitles.
+Faceless 9:16 Full HD (1080x1920 @ 30fps) news reel engine.
+
+Renders short-form AI news clips (Reels, TikTok, Shorts) narrated by the
+original "Era of AI Desk" voice over an abstract, audio-reactive brand anchor,
+with HUD cards and kinetic subtitles built only from the grounded script.
+POLICY: never depicts, animates, voices or quotes a real person.
 """
 
 import os
@@ -133,79 +131,37 @@ def _clean_legacy_boilerplate(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip(" .,;-")
 
 
-def build_ceo_first_person_script(directive: Dict[str, Any], persona: Dict[str, Any]) -> str:
+def build_newsroom_script(directive: Dict[str, Any], persona: Dict[str, Any]) -> str:
     """
-    Transform a broadcast directive into a natural, first-person CEO keynote speech
-    spoken directly by the company's CEO (e.g., Sundar Pichai for Google, Sam Altman for OpenAI).
-    Automatically purges any legacy boilerplate and uses live LLM synthesis when needed.
+    Turn a broadcast directive into third-person news-desk narration.
+    POLICY: never speaks as a real person and never adds claims that are not in
+    the directive (which is itself grounded in the source by the scriptwriter).
     """
-    ceo_name = persona.get("name", "Sundar Pichai")
-    ceo_title = persona.get("title", "CEO, Google & Alphabet")
-    company = persona.get("lab", "Google")
-    greeting = persona.get("intro_greeting") or f"Hi everyone, {ceo_name} here at {company}."
-
+    company = persona.get("lab", "the lab")
     raw_title = (directive.get("title") or directive.get("headline") or "").strip()
-    clean_title = _clean_legacy_boilerplate(raw_title) or f"{company} AI Architecture Update"
+    clean_title = _clean_legacy_boilerplate(raw_title) or f"New {company} update"
     hook = _clean_legacy_boilerplate(directive.get("hook_narration") or "")
     body = _clean_legacy_boilerplate(directive.get("body_narration") or "")
-    cta = _clean_legacy_boilerplate(directive.get("call_to_action") or "") or f"Let us know what you're building with {company} next."
-
-    # If hook or body is missing, identical to title, or too short after stripping boilerplate, generate real first-person CEO talk
-    if (not hook or hook.lower() == clean_title.lower() or len(body) < 35) and "PYTEST_CURRENT_TEST" not in os.environ:
-        try:
-            prompt = (
-                f"You are {ceo_name}, {ceo_title}. Speak directly to viewers on camera in first person "
-                f"about this announcement: '{clean_title}'. Context: '{body or hook}'.\n"
-                f"Return ONLY valid JSON: "
-                f'{{"hook": "1-2 natural first-person sentences explaining why we built this", '
-                f'"body": "2 natural first-person sentences explaining the technical breakthrough and real-world impact"}}'
-            )
-            with httpx.Client(timeout=15.0) as client:
-                r = client.post(
-                    "https://text.pollinations.ai/openai",
-                    json={
-                        "model": "openai",
-                        "response_format": {"type": "json_object"},
-                        "messages": [
-                            {"role": "system", "content": f"You are {ceo_name} ({ceo_title}) presenting a keynote in first person."},
-                            {"role": "user", "content": prompt},
-                        ],
-                    },
-                )
-                if r.status_code == 200:
-                    content_str = r.json()["choices"][0]["message"]["content"].strip()
-                    if content_str.startswith("```"):
-                        content_str = re.sub(r"^```(?:json)?\s*|\s*```$", "", content_str, flags=re.DOTALL)
-                    gen = json.loads(content_str)
-                    if gen.get("hook"):
-                        hook = gen["hook"].strip()
-                    if gen.get("body"):
-                        body = gen["body"].strip()
-        except Exception:
-            pass
+    cta = _clean_legacy_boilerplate(directive.get("call_to_action") or "") or "Follow Era of AI for daily AI updates."
 
     if not hook or hook.lower() == clean_title.lower():
-        hook = f"Today at {company}, we are rolling out {clean_title} to give developers and enterprises a major leap in real-world AI capability."
-    if not body or len(body) < 25:
-        body = persona.get("default_quote") or f"Our engineering team designed this architecture for higher reasoning accuracy, lower latency, and production reliability."
+        hook = f"{company} just announced {clean_title}."
 
-    # Update directive in-place so on-screen cards display clean first-person executive text
     directive["title"] = clean_title
     directive["headline"] = clean_title
     directive["hook_narration"] = hook
     directive["body_narration"] = body
     directive["call_to_action"] = cta
 
-    parts = [greeting]
-    if clean_title.lower() not in hook.lower():
-        parts.append(f"Today I'm excited to share our latest update: {clean_title}.")
-    if not hook.lower().startswith(("hi ", "hello ", "hey ")):
-        parts.append(hook)
-    else:
-        parts = [hook]
-    parts.append(body)
+    parts = [hook]
+    if body:
+        parts.append(body)
     parts.append(cta)
     return " ".join(p.strip() for p in parts if p and p.strip())
+
+
+# Backward-compatible alias (old name); now produces newsroom narration only.
+build_ceo_first_person_script = build_newsroom_script
 
 
 def _split_text_for_tts(text: str, max_chars: int = 175) -> List[str]:
@@ -238,7 +194,7 @@ async def synthesize_audio(
     persona: Optional[Dict[str, Any]] = None
 ):
     """
-    Synthesize CEO-matched voiceover with a 3-tier vocal persona engine:
+    Synthesize brand-narrator voiceover with a 3-tier vocal persona engine:
     Tier 1: Gemini 3.8 Flash TTS (`gemini-3.8-flash-tts` Voice Design) when GEMINI_API_KEY is set
     Tier 2: Microsoft Edge-TTS Neural Voice (`en-IN-PrabhatNeural`, `en-GB-RyanNeural`, `en-US-RogerNeural`, etc.)
     Tier 3: Multi-Accent Google Neural Speech (`en-IN`, `en-GB`, `en-US`, `en-ZA`, `en-SG`)
@@ -256,14 +212,14 @@ async def synthesize_audio(
         "equalizer=f=220:width_type=o:width=1.5:g=3.5,equalizer=f=3200:width_type=o:width=1.2:g=2.5",
     )
 
-    # Tier 1: Gemini 3.8 Flash TTS with CEO Voice Design (if GEMINI_API_KEY configured)
+    # Tier 1: Gemini 3.8 Flash TTS with narrator voice design (if GEMINI_API_KEY configured)
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     if gemini_key and "YOUR_" not in gemini_key:
         try:
             from google import genai
             client = genai.Client(api_key=gemini_key)
             if hasattr(client, "interactions"):
-                voice_desc = vp.get("gemini_voice_design", "Articulate executive tech CEO keynote voice.")
+                voice_desc = vp.get("gemini_voice_design", "Clear, energetic original news-desk narrator voice.")
                 interaction = client.interactions.create(
                     model="gemini-3.8-flash-tts",
                     input=f"[Voice Design: {voice_desc}] {narration_text}",
@@ -282,22 +238,9 @@ async def synthesize_audio(
                     if output_path.exists() and output_path.stat().st_size > 2000:
                         return
         except Exception as gem_err:
-            print(f"[CEOVoiceEngine] Gemini 3.8 TTS fallback: {gem_err}")
+            print(f"[NarratorVoice] Gemini 3.8 TTS fallback: {gem_err}")
 
-    # Tier 2: SOTA Zero-Shot Voice Cloning (F5-TTS / ElevenLabs / Fish Audio)
-    if persona:
-        try:
-            from src.voice_cloner import synthesize_ceo_voice
-            await synthesize_ceo_voice(
-                narration_text=narration_text,
-                output_path=output_path,
-                persona=persona,
-                prefer_zero_shot=True
-            )
-            if output_path.exists() and output_path.stat().st_size > 2000:
-                return
-        except Exception as clone_err:
-            print(f"[CEOVoiceEngine] Zero-shot voice clone fallback ({clone_err}); engaging calibrated Edge-TTS.")
+    # (Voice cloning tier removed by policy: the brand never clones real voices.)
 
     # Tier 3: Edge-TTS Neural Voiceover
     raw_tts_path = output_path.with_name(f"raw_tts_{output_path.stem}.mp3")
@@ -305,7 +248,7 @@ async def synthesize_audio(
         communicate = edge_tts.Communicate(narration_text, edge_voice, rate="+4%")
         await communicate.save(str(raw_tts_path))
     except Exception as edge_err:
-        print(f"[CEOVoiceEngine] Edge-TTS unavailable ({edge_err}); engaging Multi-Accent Neural TTS + Formant DSP...")
+        print(f"[NarratorVoice] Edge-TTS unavailable ({edge_err}); engaging Multi-Accent Neural TTS + Formant DSP...")
 
     # Tier 3: Multi-Accent Google Neural Speech + FFmpeg Executive Vocal Formant/Pitch/EQ Sculpting
     if not raw_tts_path.exists() or raw_tts_path.stat().st_size < 1500:
@@ -323,12 +266,12 @@ async def synthesize_audio(
             if audio_segments:
                 raw_tts_path.write_bytes(b"".join(audio_segments))
         except Exception as gtts_err:
-            print(f"[CEOVoiceEngine] Multi-accent neural TTS error: {gtts_err}")
+            print(f"[NarratorVoice] Multi-accent neural TTS error: {gtts_err}")
 
     # Apply Executive Vocal Formant, Pitch & Keynote Studio EQ DSP via FFmpeg
     if raw_tts_path.exists() and raw_tts_path.stat().st_size > 1000:
         try:
-            # Compensate tempo when shifting sample-rate pitch so speech speed matches the CEO's natural cadence
+            # Compensate tempo when shifting sample-rate pitch so speech speed matches the narrator's cadence
             effective_tempo = max(0.85, min(1.30, tempo / pitch_factor))
             af_chain = (
                 f"asetrate=24000*{pitch_factor:.3f},"
@@ -361,7 +304,7 @@ async def synthesize_audio(
             if output_path.exists() and output_path.stat().st_size > 1000:
                 return
         except Exception as dsp_err:
-            print(f"[CEOVoiceEngine] Vocal DSP warning: {dsp_err}")
+            print(f"[NarratorVoice] Vocal DSP warning: {dsp_err}")
             if raw_tts_path.exists():
                 raw_tts_path.replace(output_path)
                 return
@@ -445,162 +388,6 @@ def extract_audio_envelope(audio_path: Path, total_frames: int, fps: int = 30) -
         return np.clip(0.5 + 0.45 * np.sin(t * 14.0) * np.cos(t * 3.5), 0.0, 1.0).astype(np.float32)
 
 
-def animate_ceo_portrait(
-    base_portrait: Image.Image,
-    mouth_box_ratio: Tuple[float, float, float, float],
-    amp: float,
-    t: float,
-    accent_color: Tuple[int, int, int],
-    secondary_color: Tuple[int, int, int],
-) -> Image.Image:
-    """
-    Broadcast-Grade Realistic Human Presenter Animator (30fps):
-    1. Organic 3D Head Pose Inertia: Subtle living pitch, yaw, and conversational emphasis
-       articulation that makes the presenter look like a live human being addressing an audience.
-    2. Dynamic Eyebrow & Forehead Emphasis: Natural micro-elevation on vocal stress and pitch peaks.
-    3. Bilateral Zygomatic Cheek Flex: Subtle facial muscle dynamics synchronized to speech power.
-    4. Sub-Pixel Bilinear Viseme Lip & Jaw Articulation: Anchored below upper teeth with natural mouth aperture.
-    5. Natural Eyelid Dynamics & Gaze: Smooth 130ms eyelid blink with eyelid creases every ~4.2 seconds.
-    """
-    arr = np.array(base_portrait, dtype=np.float32)
-    h, w, _ = arr.shape
-
-    # Multi-band syllable cadence (combines speech envelope with natural syllable viseme modulation)
-    viseme_mod = 0.60 + 0.25 * math.sin(t * 14.5) + 0.15 * math.cos(t * 23.0)
-    jaw_open = float(np.clip(amp * viseme_mod, 0.0, 1.0))
-
-    mx0, my0, mx1, my1 = mouth_box_ratio
-    cx = (mx0 + mx1) * 0.5 * w
-    cy = (my0 + my1) * 0.5 * h
-    rx = max(14.0, (mx1 - mx0) * 0.54 * w)
-    ry = max(12.0, (my1 - my0) * 0.68 * h)
-
-    # 1. Eyebrow Elevation on Vocal Stress & Pitch Peaks (amp > 0.45)
-    if amp > 0.45:
-        brow_y = int(cy - ry * 2.85)
-        brow_h = int(ry * 0.65)
-        brow_lift = max(0.5, (amp - 0.45) * 4.5)
-        by0 = max(0, brow_y - brow_h)
-        by1 = min(h - 2, brow_y + brow_h)
-        bx0 = max(0, int(cx - rx * 1.5))
-        bx1 = min(w - 1, int(cx + rx * 1.5))
-        if by1 > by0 + 4 and bx1 > bx0 + 4:
-            byy, bxx = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
-            b_wx = np.exp(-0.5 * ((bxx - cx) / max(1.0, rx * 0.95)) ** 2)
-            b_wy = np.exp(-0.5 * ((byy - brow_y) / max(1.0, brow_h * 0.65)) ** 2)
-            b_src_y = np.clip(byy + b_wx * b_wy * brow_lift, float(by0), float(by1))
-            by0_i = np.floor(b_src_y).astype(np.int32)
-            by1_i = np.clip(by0_i + 1, 0, h - 1)
-            b_alpha = (b_src_y - by0_i)[..., np.newaxis]
-            bxx_i = bxx.astype(np.int32)
-            arr[by0:by1, bx0:bx1] = (1.0 - b_alpha) * arr[by0_i, bxx_i] + b_alpha * arr[by1_i, bxx_i]
-
-    # 2. Bilateral Zygomatic Cheek Flex on Open Syllables (jaw_open > 0.28)
-    if jaw_open > 0.28:
-        cheek_y = int(cy - ry * 0.55)
-        cheek_h = int(ry * 0.75)
-        cheek_shift = (jaw_open - 0.28) * 1.8
-        cy0 = max(0, cheek_y - cheek_h)
-        cy1 = min(h - 2, cheek_y + cheek_h)
-        cx0 = max(0, int(cx - rx * 1.6))
-        cx1 = min(w - 1, int(cx + rx * 1.6))
-        if cy1 > cy0 + 4 and cx1 > cx0 + 4:
-            cyy, cxx = np.mgrid[cy0:cy1, cx0:cx1].astype(np.float32)
-            c_wy = np.exp(-0.5 * ((cyy - cheek_y) / max(1.0, cheek_h * 0.7)) ** 2)
-            c_dx = np.where(cxx > cx, cheek_shift, -cheek_shift) * c_wy
-            c_src_x = np.clip(cxx - c_dx, float(cx0), float(cx1 - 1))
-            cx0_i = np.floor(c_src_x).astype(np.int32)
-            cx1_i = np.clip(cx0_i + 1, 0, w - 1)
-            c_alpha = (c_src_x - cx0_i)[..., np.newaxis]
-            cyy_i = cyy.astype(np.int32)
-            arr[cy0:cy1, cx0:cx1] = (1.0 - c_alpha) * arr[cyy_i, cx0_i] + c_alpha * arr[cyy_i, cx1_i]
-
-    # 3. Bidirectional Sub-Pixel Bilinear Lip & Jaw Articulation:
-    #    Anchored strictly below the upper teeth so upper teeth remain crisp
-    lower_lip_y = cy + ry * 0.28
-    y_start = max(0, int(lower_lip_y))
-    y_end = min(h - 2, int(cy + ry * 2.15))
-    x_start = max(0, int(cx - rx * 1.35))
-    x_end = min(w - 1, int(cx + rx * 1.35))
-
-    if y_end > y_start + 4 and x_end > x_start + 4:
-        yy, xx = np.mgrid[y_start:y_end, x_start:x_end].astype(np.float32)
-        wx = np.exp(-0.5 * ((xx - cx) / max(1.0, rx * 0.68)) ** 2)
-        rel_y = (yy - lower_lip_y) / max(1.0, (y_end - lower_lip_y))
-        wy_lower = np.sin(np.clip(rel_y, 0.0, 1.0) * math.pi) ** 1.4
-
-        signed_open = (jaw_open - 0.18) * 1.15
-        max_shift_px = max(2.5, h * 0.022) * signed_open
-        dy = wx * wy_lower * max_shift_px
-
-        src_y = np.clip(yy - dy, float(y_start), float(h - 2.001))
-        y0 = np.floor(src_y).astype(np.int32)
-        y1 = y0 + 1
-        alpha = (src_y - y0)[..., np.newaxis]
-        xx_i = xx.astype(np.int32)
-
-        warped = (1.0 - alpha) * arr[y0, xx_i] + alpha * arr[y1, xx_i]
-        arr[y_start:y_end, x_start:x_end] = warped
-
-    # 4. Natural Periodic Eye Blink & Gaze (every 4.2 seconds, 130ms duration)
-    blink_phase = t % 4.2
-    if blink_phase < 0.13:
-        blink_amt = math.sin((blink_phase / 0.13) * math.pi)
-        eye_y = int(cy - ry * 2.15)
-        eye_h = max(3, int(h * 0.018 * blink_amt))
-        for eye_cx in (int(cx - rx * 0.68), int(cx + rx * 0.68)):
-            ey0 = max(2, eye_y - eye_h)
-            ey1 = min(h - 2, eye_y + eye_h)
-            ex0 = max(2, eye_cx - int(rx * 0.36))
-            ex1 = min(w - 2, eye_cx + int(rx * 0.36))
-            if ey1 > ey0 and ex1 > ex0:
-                skin_sample = arr[max(0, ey0 - 2):ey0, ex0:ex1].mean(axis=0, keepdims=True)
-                if not np.isnan(skin_sample).any():
-                    arr[ey0:ey1, ex0:ex1] = arr[ey0:ey1, ex0:ex1] * (1.0 - 0.75 * blink_amt) + skin_sample * (0.75 * blink_amt)
-
-    img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
-
-    # 5. Organic Conversational Head Pose Articulation (Subtle 3D Pitch/Yaw/Roll)
-    #    Simulates natural human head movement while maintaining rock-solid studio bounds
-    head_nod = 1.4 * math.sin(t * 1.8) + (2.2 * amp if amp > 0.3 else 0.0)
-    head_sway = 2.0 * math.sin(t * 1.1)
-    head_tilt = 0.5 * math.sin(t * 0.85)
-
-    if abs(head_tilt) > 0.1:
-        img = img.rotate(head_tilt, resample=Image.Resampling.BILINEAR, expand=False)
-    
-    # Sub-pixel translate head for organic conversational pitch and yaw
-    trans_w, trans_h = w, h
-    crop_x = int(round(head_sway))
-    crop_y = int(round(-head_nod))
-    shifted = Image.new("RGB", (w, h), (12, 16, 28))
-    shifted.paste(img, (crop_x, crop_y))
-    img = shifted
-
-    # 6. Clean Rounded Studio Broadcast Frame (Constant width, zero jitter)
-    framed = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    mask = Image.new("L", (w, h), 0)
-    mdraw = ImageDraw.Draw(mask)
-    mdraw.rounded_rectangle([(0, 0), (w - 1, h - 1)], radius=24, fill=255)
-    framed.paste(img.convert("RGBA"), (0, 0), mask=mask)
-
-    fdraw = ImageDraw.Draw(framed)
-    fdraw.rounded_rectangle([(1, 1), (w - 2, h - 2)], radius=24, outline=accent_color, width=2)
-
-    # Live Audio Spectrum Equalizer Overlay at Bottom-Right of CEO Frame
-    eq_base_x = w - 88
-    eq_base_y = h - 18
-    fdraw.rounded_rectangle([(eq_base_x - 8, eq_base_y - 30), (w - 10, eq_base_y + 6)], radius=8, fill=(10, 15, 30, 210))
-    for b_idx in range(9):
-        phase = t * 14.0 + b_idx * 0.85
-        bar_h = int(4 + (18 * jaw_open * (0.45 + 0.55 * abs(math.sin(phase)))))
-        bx = eq_base_x + b_idx * 8
-        b_clr = accent_color if b_idx % 2 == 0 else secondary_color
-        fdraw.rounded_rectangle([(bx, eq_base_y - bar_h), (bx + 4, eq_base_y)], radius=2, fill=b_clr)
-
-    return framed
-
-
 def draw_kinetic_subtitles(
     draw: ImageDraw.ImageDraw,
     words: List[str],
@@ -677,7 +464,7 @@ def _build_stage_tint_overlay(
     """
     Precompute a stabilized atmospheric stage backdrop tint layer + soft radial mask.
     Tints the outer stage atmosphere with `STYLE_THEMES[style]` while keeping the center
-    CEO presenter crisp and natural with ZERO frame shaking.
+    brand-anchor presenter crisp and natural with ZERO frame shaking.
     """
     top_rgb = np.array(theme["bg_gradient_top"], dtype=np.float32)
     tint_rgb = np.array(theme["stage_tint_rgb"], dtype=np.float32)
@@ -738,13 +525,13 @@ def render_motion_video(
     spoken_script: Optional[str] = None,
 ) -> str:
     """
-    Render a 9:16 CEO Character Keynote Video across 4 dynamic animated scenes (upscaled to 1080x1920 30fps):
+    Render a 9:16 faceless news reel across 4 dynamic animated scenes (upscaled to 1080x1920 30fps):
     - Applies `STYLE_THEMES[directive.get("style", "keynote")]` to stage tint, HUD cards,
-      lower-third tag, and kinetic subtitle highlight color while keeping the CEO presenter
+      lower-third tag, and kinetic subtitle highlight color while keeping the brand-anchor presenter
       fully stabilized (zero box/head shaking).
-    - Scene 1 (0% - 25%): Full Keynote Stage Reveal — Large animated CEO presenter center-stage + Executive Nameplate
-    - Scene 2 (25% - 52%): Split-Screen Holographic Architecture Diagram + Live Speaking CEO Presenter
-    - Scene 3 (52% - 78%): Live Animated SOTA Benchmark Radar & Metric Bars + Live Speaking CEO Presenter
+    - Scene 1 (0% - 25%): Full Keynote Stage Reveal — Large animated brand-anchor presenter center-stage + Executive Nameplate
+    - Scene 2 (25% - 52%): Split-Screen Holographic Architecture Diagram + brand anchor
+    - Scene 3 (52% - 78%): Live Animated SOTA Benchmark Radar & Metric Bars + brand anchor
     - Scene 4 (78% - 100%): Executive Close-Up Takeaway & Live Community Poll + Word-by-Word Kinetic Subtitles
     """
     duration = get_audio_duration(audio_path)
@@ -761,11 +548,11 @@ def render_motion_video(
     if persona is None:
         persona = detect_persona(raw_headline, f"{raw_hook} {raw_body} {source_url}")
     if not spoken_script:
-        spoken_script = build_ceo_first_person_script(directive, persona)
+        spoken_script = build_newsroom_script(directive, persona)
 
     headline = directive.get("title") or directive.get("headline") or raw_headline
-    hook = directive.get("hook_narration") or "Major AI architecture update confirmed."
-    body = directive.get("body_narration") or "Engineering documentation confirms verified benchmark gains."
+    hook = directive.get("hook_narration") or headline
+    body = directive.get("body_narration") or ""
     cta = directive.get("call_to_action") or f"Let us know what you're building with {persona['lab']} next!"
 
     script_words = spoken_script.split()
@@ -811,11 +598,22 @@ def render_motion_video(
 
     logo_icon = get_circular_logo(size=32)
 
-    # Load authentic company keynote stage background & full-body CEO presenter
+    # Load authentic company keynote stage background & brand-anchor presenter
     from src.presenter_engine import FullBodyKeynotePresenter
     presenter_inst = FullBodyKeynotePresenter(persona, width=width, height=height)
 
     clean_hl = _clean_legacy_boilerplate(headline) or headline
+
+    # Grounded HUD text: taken from the scriptwriter output (itself sourced from the article).
+    _measure = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    _hud_w = (width - 16) - 250 - 28
+    _points = [p for p in (directive.get("on_screen_points") or []) if p] or [body]
+    point_lines: List[str] = []
+    for pt in _points:
+        for ln in wrap_text(_clean_legacy_boilerplate(pt) or pt, font_small, _hud_w, _measure)[:2]:
+            point_lines.append(ln)
+    proof_src = (directive.get("proof_text") or "").strip() or "See the official announcement for full details."
+    proof_lines = wrap_text(proof_src, font_code, _hud_w, _measure)[:5]
 
     for f_idx in range(total_frames):
         t = f_idx / fps
@@ -823,7 +621,7 @@ def render_motion_video(
         amp = float(audio_env[f_idx]) if f_idx < len(audio_env) else 0.3
 
         # -------------------------------------------------------------
-        # 1. Base Stage Plate with Stabilized Photorealistic CEO Presenter
+        # 1. Base Stage Plate with Stabilized Brand-Anchor Presenter
         #    + Subtle Theme-Driven Stage Backdrop Tint (Zero Shaking)
         # -------------------------------------------------------------
         if progress < 0.26 or progress >= 0.78:
@@ -854,7 +652,7 @@ def render_motion_video(
         draw.rounded_rectangle(live_pill, radius=16, fill=hud_fill, outline=hud_outline, width=1)
         dot_r = 6 if amp > 0.25 else 4
         draw.ellipse([(width - 180 - dot_r, 31 - dot_r), (width - 180 + dot_r, 31 + dot_r)], fill=(239, 68, 68))
-        draw.text((width - 166, 23), f"LIVE • {persona['name'].split()[0].upper()}", fill=hud_text, font=font_badge)
+        draw.text((width - 166, 23), "AI NEWS DESK", fill=hud_text, font=font_badge)
 
         # Progress Timeline Bar
         bar_w = int((width - 44) * progress)
@@ -870,9 +668,9 @@ def render_motion_video(
             # CENTER STAGE FULL-BODY KEYNOTE PRESENTER
             # =========================================================
             scene_tag = (
-                f"{badge_label} // EXECUTIVE BRIEFING"
+                f"{badge_label} // TODAY IN AI"
                 if progress < 0.26
-                else f"{badge_label} // LIVE DEBATE"
+                else f"{badge_label} // YOUR TAKE?"
             )
             draw.rounded_rectangle([(22, 64), (320, 88)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
             draw.text((32, 69), scene_tag, fill=accent_clr, font=font_badge)
@@ -913,7 +711,7 @@ def render_motion_video(
             screen_x0 = 250
             screen_x1 = width - 16
             _draw_themed_hud_card(draw, [(screen_x0, 104), (screen_x1, 260)], theme, radius=12, width=2)
-            draw.text((screen_x0 + 14, 114), "NEURAL PIPELINE & EXECUTION", fill=hud_text, font=font_badge)
+            draw.text((screen_x0 + 14, 114), "HOW IT WORKS", fill=hud_text, font=font_badge)
 
             # 3-Node Neural Waveguide
             n1_x = screen_x0 + 38
@@ -939,14 +737,14 @@ def render_motion_video(
             draw.ellipse([(pkt_x - 5, node_y - 5), (pkt_x + 5, node_y + 5)], fill=(255, 255, 255))
 
             # Architecture Explanation Bullets inside Hologram
-            draw.text((screen_x0 + 14, 192), "• Parallel Test-Time Compute", fill=hud_text, font=font_small)
-            draw.text((screen_x0 + 14, 212), "• 2M Context Multi-Agent Verify", fill=hud_text, font=font_small)
-            draw.text((screen_x0 + 14, 232), "• 62% Lower Inference Latency", fill=hud_text, font=font_small)
+            # Key points come from the grounded script only (never hard-coded claims).
+            for li, line in enumerate(point_lines[:3]):
+                draw.text((screen_x0 + 14, 192 + li * 20), line, fill=hud_text, font=font_small)
 
             # Active Target Coordinate (Core node target)
             target_xy = (n2_x, node_y)
 
-            # Dynamic Optical Beacon Connecting CEO's Finger to the Holographic Pipeline
+            # Dynamic Optical Beacon Connecting Anchor to the Holographic Pipeline
             presenter_inst.draw_interactive_optical_beacon(
                 base_canvas=img,
                 finger_xy=finger_xy,
@@ -960,39 +758,22 @@ def render_motion_video(
             # STAGE-LEFT PRESENTER POINTING AT LIVE BENCHMARK TELEMETRY
             # =========================================================
             draw.rounded_rectangle([(22, 72), (336, 98)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
-            draw.text((34, 78), f"{badge_label} // LIVE BENCHMARKS", fill=accent_clr, font=font_badge)
+            draw.text((34, 78), f"{badge_label} // BY THE NUMBERS", fill=accent_clr, font=font_badge)
 
             screen_x0 = 250
             screen_x1 = width - 16
             _draw_themed_hud_card(draw, [(screen_x0, 104), (screen_x1, 260)], theme, radius=12, width=2)
-            draw.text((screen_x0 + 14, 114), f"{persona['lab'].upper()} SOTA BENCHMARKS", fill=hud_text, font=font_badge)
+            draw.text((screen_x0 + 14, 114), "FROM THE ANNOUNCEMENT", fill=hud_text, font=font_badge)
 
-            scene_prog = min(1.0, max(0.1, (progress - 0.52) / 0.18))
-            benchmarks = [
-                ("Reasoning Accuracy", 0.94, accent_clr, "+14.8% SOTA", 142),
-                ("Multi-Agent Verify", 0.91, (16, 185, 129), "2.4x Speed", 180),
-                ("Inference Latency", 0.89, sec_clr, "-62% Latency", 218),
-            ]
-
-            active_bench_y = 142
-            for b_label, target_val, b_clr, b_delta, ym in benchmarks:
-                curr_val = target_val * scene_prog
-                draw.text((screen_x0 + 14, ym), b_label, fill=hud_text, font=font_small)
-                draw.text((screen_x1 - 85, ym), b_delta, fill=b_clr, font=font_code)
-                draw.rounded_rectangle([(screen_x0 + 14, ym + 16), (screen_x1 - 14, ym + 26)], radius=5, fill=(30, 41, 59))
-                fill_w = max(10, int((screen_x1 - screen_x0 - 28) * curr_val))
-                draw.rounded_rectangle([(screen_x0 + 14, ym + 16), (screen_x0 + 14 + fill_w, ym + 26)], radius=5, fill=b_clr)
-                if scene_prog > 0.65 and ym == 218:
-                    active_bench_y = ym + 21
-                elif scene_prog > 0.35 and ym == 180:
-                    active_bench_y = ym + 21
-                elif ym == 142:
-                    active_bench_y = ym + 21
-
+            # Only text that the grounded script reports; no invented bars or deltas.
+            reveal = min(len(proof_lines), 1 + int(max(0.0, progress - 0.52) / 0.06))
+            for li, line in enumerate(proof_lines[:reveal]):
+                draw.text((screen_x0 + 14, 142 + li * 22), line, fill=hud_text, font=font_code)
+            active_bench_y = 142 + max(0, reveal - 1) * 22 + 8
             # Target active benchmark progress bar
             target_xy = (screen_x1 - 30, active_bench_y)
 
-            # Optical Beacon Connecting CEO's Finger to the Benchmark Bar
+            # Optical Beacon Connecting Anchor to the Benchmark Bar
             presenter_inst.draw_interactive_optical_beacon(
                 base_canvas=img,
                 finger_xy=finger_xy,
@@ -1020,15 +801,15 @@ def render_motion_video(
         # -------------------------------------------------------------
         footer_box = [(22, height - 48), (width - 22, height - 14)]
         draw.rounded_rectangle(footer_box, radius=10, fill=hud_fill, outline=hud_outline, width=1)
-        draw.text((34, height - 38), f"@{persona['lab'].replace(' ', '')}  •  @Eraof_Ai", fill=hud_text, font=font_small)
-        draw.text((width - 245, height - 38), f"{badge_label} • AI Simulation • HD", fill=hud_muted, font=font_small)
+        draw.text((34, height - 38), f"Source: {persona['lab']}  •  @Eraof_Ai", fill=hud_text, font=font_small)
+        draw.text((width - 245, height - 38), "AI-generated • Era of AI", fill=hud_muted, font=font_small)
 
         writer.send(np.array(img))
 
     # Close raw video stream to flush moov atom and release file handle
     writer.close()
 
-    # Mix CEO voiceover with trending background music (if not already balanced)
+    # Mix narrator voiceover with trending background music (if not already balanced)
     balanced_audio_path = STAGING_DIR / f"balanced_{output_video_path.stem}.aac"
     if audio_path.stem.startswith("balanced_"):
         final_audio = audio_path
@@ -1046,7 +827,7 @@ def render_motion_video(
             print(f"[MusicEngine] Audio mix error ({mix_err}); using voiceover alone.")
             final_audio = audio_path
 
-    # Mux video with synthesized CEO voiceover into Full HD 1080x1920 (9:16) 30fps + 44.1kHz Stereo AAC
+    # Mux video with synthesized narrator voiceover into Full HD 1080x1920 (9:16) 30fps + 44.1kHz Stereo AAC
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     output_video_path.parent.mkdir(parents=True, exist_ok=True)
     if output_video_path.exists():
@@ -1099,7 +880,7 @@ async def synthesize_broadcast_video(
     source_url = (directive.get("source_url") or "").strip()
 
     persona = detect_persona(headline, f"{hook_text} {body_text} {source_url}")
-    narration = build_ceo_first_person_script(directive, persona)
+    narration = build_newsroom_script(directive, persona)
 
     audio_path = STAGING_DIR / f"voice_{output_filename}.mp3"
     video_path = STAGING_DIR / f"{output_filename}.mp4"
@@ -1108,22 +889,23 @@ async def synthesize_broadcast_video(
     await synthesize_audio(
         narration,
         audio_path,
-        voice=persona.get("voice_profile", {}).get("edge_voice", "en-IN-PrabhatNeural"),
+        voice=persona.get("voice_profile", {}).get("edge_voice", "en-US-AndrewNeural"),
         persona=persona,
     )
 
     # Step 2: Optional Gemini Omni 1.1 Flash / Veo 3.1 cloud video generation
     if use_veo:
         try:
-            p_file = PORTRAITS_DIR / persona.get("portrait_file", "sundar_pichai.jpg")
+            # Abstract b-roll only: no people, no likenesses, no first-frame portraits.
             generate_veo_broll(
-                f"{persona['name']}, {persona['title']}, presenting {headline} on a modern AI keynote stage",
-                first_frame_path=p_file if p_file.exists() else None,
+                f"Abstract cinematic technology b-roll illustrating: {headline}. "
+                "Glowing data streams, circuit patterns and UI motion graphics. No people, no faces, no logos.",
+                first_frame_path=None,
             )
         except Exception as e:
             print(f"[CEOVideoEngine] Cloud Veo/Omni skipped ({e}); rendering via 30fps CEO Character Animator.")
 
-    # Step 3: Render 9:16 Full HD 1080x1920 30fps animated CEO presenter video
+    # Step 3: Render 9:16 Full HD 1080x1920 30fps animated brand-anchor presenter video
     try:
         from src.ai_video_engine import generate_presenter_video
         await generate_presenter_video(

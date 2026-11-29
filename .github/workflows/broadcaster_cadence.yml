@@ -16,32 +16,41 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Trigger Multi-Cadence Autonomous Broadcaster
+        env:
+          # Repo secret (Settings -> Secrets and variables -> Actions); must equal ADMIN_API_KEY on Vercel.
+          ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY }}
+          TARGET_FORMAT: ${{ github.event.inputs.target_format }}
         run: |
           PROD_URL="https://ai-tech-broadcaster.vercel.app"
+          if [ -z "$ADMIN_API_KEY" ]; then
+            echo "::error::ADMIN_API_KEY repo secret is not set; /api/cron/* requires it."
+            exit 1
+          fi
+          AUTH_HEADER="Authorization: Bearer $ADMIN_API_KEY"
           MINUTE=$(date +%-M)
           echo "Current UTC minute: $MINUTE"
 
-          if [ "${{ github.event.inputs.target_format }}" = "story" ]; then
+          if [ "$TARGET_FORMAT" = "story" ]; then
             echo "⚡ Triggering Story Cycle (15m)..."
-            curl -s -X POST "$PROD_URL/api/cron/story"
-          elif [ "${{ github.event.inputs.target_format }}" = "reel" ]; then
+            curl -sS --fail-with-body -X POST -H "$AUTH_HEADER" "$PROD_URL/api/cron/story"
+          elif [ "$TARGET_FORMAT" = "reel" ]; then
             echo "🎬 Triggering Reel Cycle (30m)..."
-            curl -s -X POST "$PROD_URL/api/cron/reel"
-          elif [ "${{ github.event.inputs.target_format }}" = "post" ]; then
+            curl -sS --fail-with-body -X POST -H "$AUTH_HEADER" "$PROD_URL/api/cron/reel"
+          elif [ "$TARGET_FORMAT" = "post" ]; then
             echo "📰 Triggering Feed Post Cycle (1h)..."
-            curl -s -X POST "$PROD_URL/api/cron/post"
+            curl -sS --fail-with-body -X POST -H "$AUTH_HEADER" "$PROD_URL/api/cron/post"
           else
             # Autonomous multi-cadence logic:
             echo "⚡ Triggering Story (Every 15 mins)..."
-            curl -s -X POST "$PROD_URL/api/cron/story"
+            curl -sS --fail-with-body -X POST -H "$AUTH_HEADER" "$PROD_URL/api/cron/story"
 
             if [ "$MINUTE" -ge 25 ] && [ "$MINUTE" -le 35 ] || [ "$MINUTE" -ge 55 ] || [ "$MINUTE" -le 5 ]; then
               echo "🎬 Triggering Reel (Every 30 mins)..."
-              curl -s -X POST "$PROD_URL/api/cron/reel"
+              curl -sS --fail-with-body -X POST -H "$AUTH_HEADER" "$PROD_URL/api/cron/reel"
             fi
 
             if [ "$MINUTE" -ge 55 ] || [ "$MINUTE" -le 5 ]; then
               echo "📰 Triggering Feed Post (Every 1 hour)..."
-              curl -s -X POST "$PROD_URL/api/cron/post"
+              curl -sS --fail-with-body -X POST -H "$AUTH_HEADER" "$PROD_URL/api/cron/post"
             fi
           fi

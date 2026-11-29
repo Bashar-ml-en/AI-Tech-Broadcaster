@@ -5,7 +5,16 @@ Tests for Aegis Mission Control Dashboard & Telemetry APIs.
 import os
 from pathlib import Path
 from fastapi.testclient import TestClient
+import pytest
 from src.webhook_server import app, root_dir
+
+ADMIN_KEY = "test-admin-key-aegis"
+AUTH = {"X-API-Key": ADMIN_KEY}
+
+
+@pytest.fixture(autouse=True)
+def _admin_api_key(monkeypatch):
+    monkeypatch.setenv("ADMIN_API_KEY", ADMIN_KEY)
 
 
 def test_aegis_dashboard_html_response():
@@ -61,21 +70,21 @@ def test_aegis_cycle_lock_clear():
     lock_file.touch()
     assert lock_file.exists()
 
-    response = client.post("/api/lock/clear")
+    response = client.post("/api/lock/clear", headers=AUTH)
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "cleared"
     assert not lock_file.exists()
 
     # Second call should indicate not found
-    response_second = client.post("/api/lock/clear")
+    response_second = client.post("/api/lock/clear", headers=AUTH)
     assert response_second.status_code == 200
     assert response_second.json()["status"] == "not_found"
 
 
 def test_aegis_broadcast_trigger():
     client = TestClient(app)
-    response = client.post("/api/broadcast/trigger", json={"format": "reel", "force": True})
+    response = client.post("/api/broadcast/trigger", json={"format": "reel", "force": True}, headers=AUTH)
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "triggered"
@@ -108,13 +117,14 @@ def test_aegis_platforms_reach_and_ledger():
 
 def test_aegis_subagent_action_and_mcp_execute():
     client = TestClient(app)
-    sa_resp = client.post("/api/subagents/SA-06/action", json={"action": "diagnostics"})
+    sa_resp = client.post("/api/subagents/SA-06/action", json={"action": "diagnostics"}, headers=AUTH)
     assert sa_resp.status_code == 200
     assert sa_resp.json()["status"] == "ok"
 
     mcp_resp = client.post(
         "/api/mcp/execute",
-        json={"tool": "get_platform_reach_ledger", "params": {"platform": "tiktok"}}
+        json={"tool": "get_platform_reach_ledger", "params": {"platform": "tiktok"}},
+        headers=AUTH,
     )
     assert mcp_resp.status_code == 200
     mcp_data = mcp_resp.json()

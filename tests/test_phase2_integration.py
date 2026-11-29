@@ -430,6 +430,9 @@ def test_webhook_server_routes_reply_callbacks_and_edit_messages(monkeypatch, tm
     monkeypatch.setenv("DATABASE_PATH", str(db_path))
     monkeypatch.setenv("PUBLISH_MODE", "simulate")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "test-webhook-secret")
+    monkeypatch.setenv("TELEGRAM_ADMIN_IDS", "9999")
+    tg_headers = {"X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"}
 
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -449,6 +452,7 @@ def test_webhook_server_routes_reply_callbacks_and_edit_messages(monkeypatch, tm
     # 1. reply:send:1 via POST /api/telegram/webhook
     resp_send = client.post(
         "/api/telegram/webhook",
+        headers=tg_headers,
         json={
             "callback_query": {
                 "id": "cb_1",
@@ -467,6 +471,7 @@ def test_webhook_server_routes_reply_callbacks_and_edit_messages(monkeypatch, tm
     # 2. reply:edit:2 via POST /api/telegram/webhook -> sets awaiting_edit
     resp_edit = client.post(
         "/api/telegram/webhook",
+        headers=tg_headers,
         json={
             "callback_query": {
                 "id": "cb_2",
@@ -482,6 +487,7 @@ def test_webhook_server_routes_reply_callbacks_and_edit_messages(monkeypatch, tm
     # 3. User replies to Telegram card 502 with custom text (even if it includes a URL!)
     resp_msg = client.post(
         "/api/telegram/webhook",
+        headers=tg_headers,
         json={
             "message": {
                 "message_id": 601,

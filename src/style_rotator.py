@@ -35,7 +35,7 @@ STYLE_THEMES: Dict[str, Dict[str, Any]] = {
         "name": "keynote",
         "badge_label": "KEYNOTE STAGE",
         "hud_accent_style": "spotlight_glass",
-        "lower_third_tag": "Official Keynote Update",
+        "lower_third_tag": "AI News Brief",
         "bg_gradient_top": (16, 26, 54),
         "bg_gradient_bottom": (8, 14, 32),
         "grid_color": (32, 48, 86),

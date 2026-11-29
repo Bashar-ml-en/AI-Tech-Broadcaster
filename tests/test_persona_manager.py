@@ -1,44 +1,58 @@
-import pytest
-from pathlib import Path
-from src.persona_manager import detect_persona, PERSONA_REGISTRY, get_persona_stage_background
-from src.presenter_engine import FULLBODY_DIR
+"""Policy tests: the persona layer is lab themes only, never real people."""
 
-def test_persona_routing_accuracy():
+from src.persona_manager import (
+    PERSONA_REGISTRY,
+    detect_persona,
+    get_circular_avatar,
+    get_persona_by_id,
+    get_persona_portrait,
+    get_persona_stage_background,
+)
+
+REAL_PEOPLE = [
+    "pichai", "hassabis", "altman", "huang", "amodei", "zuckerberg", "wenfeng", "musk", "nadella",
+]
+
+
+def test_lab_routing():
     cases = [
-        ("OpenAI Unveils GPT-5 Frontier Model", "https://openai.com/blog", "sam_altman"),
-        ("NVIDIA Blackwell Ultra AI Clusters Ship Worldwide", "https://nvidianews.nvidia.com", "jensen_huang"),
-        ("Meta Releases Llama 4 Open Source Weights", "https://about.fb.com", "mark_zuckerberg"),
-        ("xAI Grok 3 Reasoning Engine Outperforms SOTA", "https://x.ai/news", "elon_musk"),
-        ("Anthropic Claude 3.7 Sonnet Multi-Agent Reasoning", "https://anthropic.com/news", "dario_amodei"),
-        ("Microsoft Copilot Studio Deep Azure Integration", "https://blogs.microsoft.com", "satya_nadella"),
-        ("DeepSeek R1 Open Weights Reasoning Breakthrough", "https://deepseek.com", "liang_wenfeng"),
-        ("Google DeepMind AlphaProof Solves Olympiad Geometry", "https://deepmind.google", "demis_hassabis"),
-        ("Google I/O 2026 Keynote Sundar Pichai Announces Gemini 3.0", "https://blog.google", "sundar_pichai"),
+        ("OpenAI Unveils GPT-7 Frontier Model", "https://openai.com/blog", "openai"),
+        ("NVIDIA Blackwell Ultra AI Clusters Ship", "https://nvidianews.nvidia.com", "nvidia"),
+        ("Meta Releases Llama 5 Open Weights", "https://ai.meta.com", "meta"),
+        ("xAI Grok 5 Reasoning Engine", "https://x.ai/news", "xai"),
+        ("Anthropic Claude Opus 6 Multi-Agent Reasoning", "https://anthropic.com/news", "anthropic"),
+        ("Microsoft Copilot Studio Azure Integration", "https://blogs.microsoft.com", "microsoft"),
+        ("DeepSeek V5 Open Weights", "https://deepseek.com", "deepseek"),
+        ("Google DeepMind AlphaProof Solves Geometry", "https://deepmind.google", "deepmind"),
+        ("Gemini 4 launches in Google AI Studio", "https://blog.google", "google"),
+        ("A new study on reasoning", "", "default"),
     ]
-    for headline, url, expected_ceo in cases:
-        p = detect_persona(headline, url)
-        assert p["id"] == expected_ceo, f"Failed for '{headline}': got {p['id']}, expected {expected_ceo}"
+    for headline, url, expected in cases:
+        assert detect_persona(headline, url)["id"] == expected, headline
 
-def test_general_ai_news_diversification():
-    # Verify that general AI headlines without explicit brand mentions don't all default to sundar_pichai
-    headlines = [
-        "Autonomous AI Coding Agents Revolutionize Software Engineering",
-        "Next-Generation Semiconductor Packaging Overcomes Thermal Scaling",
-        "Open-Weights Multimodal Foundations Challenge Proprietary Paradigms",
-        "Reinforcement Learning with Verifiable Rewards Breaks Reasoning Bottleneck",
-        "Enterprise Multi-Agent Orchestration Slashes Workflow Latency by 70%",
-        "Quantum-Classical Hybrid Computing Demonstrates Real-Time Error Mitigation",
-    ]
-    assigned_ceos = {detect_persona(h, "")["id"] for h in headlines}
-    assert len(assigned_ceos) > 1, f"Expected diversified hosts, but all mapped to: {assigned_ceos}"
 
-def test_all_ceos_have_dedicated_stage_plates():
-    for ceo_id in PERSONA_REGISTRY:
-        if ceo_id == "default_titan":
-            continue
-        center_plate = FULLBODY_DIR / f"{ceo_id}_stage_center.jpg"
-        pointing_plate = FULLBODY_DIR / f"{ceo_id}_stage_pointing.jpg"
-        assert center_plate.exists(), f"Missing center plate for {ceo_id}: {center_plate}"
-        assert pointing_plate.exists(), f"Missing pointing plate for {ceo_id}: {pointing_plate}"
-        assert center_plate.stat().st_size > 10000, f"Center plate for {ceo_id} is too small"
-        assert pointing_plate.stat().st_size > 10000, f"Pointing plate for {ceo_id} is too small"
+def test_no_real_person_anywhere():
+    blob = repr(PERSONA_REGISTRY).lower()
+    for name in REAL_PEOPLE:
+        assert name not in blob, f"real person reference '{name}' found in persona registry"
+    for theme in PERSONA_REGISTRY.values():
+        p = detect_persona(theme["lab"])
+        assert p["is_real_person"] is False
+        assert p["portrait_file"] is None and p["avatar_file"] is None
+        assert p["intro_greeting"] == "" and p["quote"] == ""
+        assert p["name"] == "Era of AI Desk"
+
+
+def test_legacy_ids_resolve_to_lab_themes():
+    for legacy, theme in [("sam_altman", "openai"), ("jensen_huang", "nvidia"), ("sundar_pichai", "google"),
+                          ("default_titan", "default"), ("unknown", "default")]:
+        p = get_persona_by_id(legacy)
+        assert p["id"] == theme and p["is_real_person"] is False
+
+
+def test_images_are_brand_marks_and_stages():
+    p = detect_persona("OpenAI news")
+    assert get_persona_portrait(p, (100, 120)).size == (100, 120)
+    av = get_circular_avatar(p.get("avatar_file"), size=40)
+    assert av is not None and av.size == (40, 40)
+    assert get_persona_stage_background(p, (544, 960)).size == (544, 960)

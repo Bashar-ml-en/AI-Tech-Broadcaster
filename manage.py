@@ -260,7 +260,7 @@ def cmd_studio(port: int = 8080):
     import threading
     threading.Thread(target=open_browser, daemon=True).start()
 
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run(app, host=os.getenv("WEBHOOK_HOST", "127.0.0.1"), port=port)
 
 
 def cmd_telegram_detect():

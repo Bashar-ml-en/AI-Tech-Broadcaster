@@ -251,12 +251,18 @@ def test_freevideo_client_full_http_lifecycle_and_redirect_block(tmp_path):
             "style": "keynote",
         }
 
+        # Policy: a reference image (photo animation) is always refused.
+        assert fvc.generate_freevideo_clip(
+            brief, out_mp4, aspect="9:16", seconds=6, ref_image=ref_img, persona=persona, client=client,
+        ) is False
+        assert not out_mp4.exists()
+
+        # Abstract b-roll from the brief headline is allowed.
         ok = fvc.generate_freevideo_clip(
             brief,
             out_mp4,
             aspect="9:16",
             seconds=6,
-            ref_image=ref_img,
             persona=persona,
             client=client,
         )
@@ -283,87 +289,6 @@ def test_freevideo_unreachable_server_returns_false_cleanly(tmp_path):
 
 # ------------------------------------------------------------------------------
 # 2. FreeVideo 6-Section CEO Prompt Specification Tests
-# ------------------------------------------------------------------------------
-
-
-def test_build_freevideo_ceo_prompt_six_sections_pacing_and_guards():
-    persona = get_persona_by_id("jensen_huang")
-    brief = {
-        "title": "Never Miss NVIDIA Rubin Benchmarks Without Checking Latency",
-        "hook_narration": (
-            "Hello everyone, do not miss this launch — we never ship without real silicon verification, "
-            "and nobody can ignore this massive leap in inference speed across datacenters globally right now."
-        ),
-        "body_narration": (
-            "Our new Rubin NVLink fabric is not an incremental tweak; there are no bottlenecks and "
-            "no compromises in FP4 matrix throughput for autonomous AI reasoning clusters everywhere."
-        ),
-        "call_to_action": "Do not wait — test the SDK today.",
-        "style": "keynote",
-    }
-
-    prompt = fvc.build_freevideo_ceo_prompt(brief=brief, persona=persona, has_audio_ref=True, seconds=6)
-
-    # 1. Exact 6 sections in strict order
-    section_names = [
-        "subject_definitions:",
-        "summary:",
-        "retention_analysis:",
-        "detailed_description:",
-        "overall_soundscape:",
-        "non_diegetic_music:",
-    ]
-    positions = [prompt.index(name) for name in section_names]
-    assert positions == sorted(positions), "Six sections must appear in exact FreeVideo order"
-
-    # 2. Audio reference mode & tags
-    assert "[reference generation + audio reference]" in prompt
-    assert "<Subject 1>" in prompt
-    assert "<Audio 1>" in prompt
-    assert "(S1)" in prompt
-
-    # retention_analysis must NOT contain (S1) per FreeVideo rule 6
-    ret_block = prompt.split("retention_analysis:", 1)[1].split("detailed_description:", 1)[0]
-    assert "(S1)" not in ret_block
-
-    # 3. 2-4s [Shot N] cuts with strictly increasing timestamps
-    assert "[Shot 1]" in prompt
-    assert "[Shot 2] At 00:03.000," in prompt
-
-    # 4. ~2 words/sec English pacing across <d>[English] ...</d> dialogue spans
-    spoken_spans = re.findall(r"<d>\[English\]\s*(.*?)</d>", prompt)
-    assert len(spoken_spans) >= 2
-    total_spoken_words = sum(len(span.split()) for span in spoken_spans)
-    assert total_spoken_words <= 14, f"Expected ~2 words/sec for 6s clip (<=14 words), got {total_spoken_words}"
-
-    # 5. Strict negation stripping across ENTIRE prompt
-    neg_match = re.search(
-        r"\b(?:no|not|never|without|nobody|nothing|none|cannot|don't|doesn't|won't)\b",
-        prompt,
-        re.IGNORECASE,
-    )
-    assert neg_match is None, f"Found disallowed negation token {neg_match.group(0)!r} in prompt"
-
-    # 6. Visual fault guards (unmarked props, unbranded lectern, medium/close-up framing)
-    lower = prompt.lower()
-    assert "unmarked" in lower
-    assert "unbranded" in lower
-    assert "medium shot" in lower and ("close-up" in lower or "medium close-up" in lower)
-    assert "wide shot" not in lower
-
-
-def test_build_freevideo_ceo_prompt_without_audio_ref():
-    persona = get_persona_by_id("sundar_pichai")
-    brief = {"title": "Gemini Flash Release", "hook_narration": "Gemini Flash accelerates coding workflows."}
-    prompt = fvc.build_freevideo_ceo_prompt(brief=brief, persona=persona, has_audio_ref=False, seconds=9)
-    assert "[reference generation]" in prompt
-    assert "[reference generation + audio reference]" not in prompt
-    assert "<Audio 1>" not in prompt
-    assert "[Shot 1]" in prompt and "[Shot 2] At 00:03.000," in prompt and "[Shot 3] At 00:06.000," in prompt
-
-
-# ------------------------------------------------------------------------------
-# 3. Real Synthetic FFmpeg Temporal & Audio Take-QA Tests (`vision_qa_gate.py`)
 # ------------------------------------------------------------------------------
 
 
@@ -575,7 +500,6 @@ async def test_generate_presenter_video_skips_freevideo_when_unconfigured(monkey
         Path(output_video_path).write_bytes(b"0" * 20000)
 
     with patch("src.freevideo_client.generate_freevideo_clip") as mock_fv, \
-         patch("src.ai_video_engine._generate_echomimic_video", return_value=False), \
          patch("src.video_synthesizer.render_motion_video", side_effect=_fake_render_motion):
         res = await generate_presenter_video(persona, vox, out_video, brief, prefer_ai_diffusion=True)
 
@@ -585,52 +509,30 @@ async def test_generate_presenter_video_skips_freevideo_when_unconfigured(monkey
 
 
 @pytest.mark.anyio
-async def test_generate_presenter_video_tier15_freevideo_success_and_fallback(monkeypatch, tmp_path):
-    """Verify Tier-1.5 FreeVideo activates ONLY when configured and falls back cleanly when unreachable."""
+async def test_generate_presenter_video_never_animates_a_person_even_when_freevideo_configured(monkeypatch, tmp_path):
+    """Policy: no talking-head tier. FreeVideo may only make abstract b-roll, never a clip from a portrait."""
     monkeypatch.setenv("FREEVIDEO_URL", "http://127.0.0.1:8188")
     monkeypatch.setenv("FREEVIDEO_TOKEN", "valid-token")
 
     sr = 44100
     t = np.arange(sr * 2, dtype=np.float32) / sr
     vox = _make_wav_from_samples((0.2 * np.sin(2 * math.pi * 400.0 * t)).astype(np.float32), tmp_path / "voice.wav", sr)
-    persona = get_persona_by_id("sam_altman")
-    brief = {"title": "Tier 1.5 Test", "hook_narration": "Remote GPU test.", "body_narration": "Short clip."}
-
-    # Case A: FreeVideo succeeds -> Tier-1.5 returns muxed video directly
-    out_fv = tmp_path / "tier15_success.mp4"
-    synth_clip = _make_video_from_frames(
-        [Image.new("RGB", (180, 320), (40 + i * 5, 80, 140)) for i in range(24)],
-        tmp_path / "stub_fv.mp4",
-        fps=12,
-    )
-
-    def _fake_fv_success(prompt, output_path, **kwargs):
-        Path(output_path).write_bytes(synth_clip.read_bytes())
-        return True
-
-    with patch("src.freevideo_client.generate_freevideo_clip", side_effect=_fake_fv_success) as mock_fv, \
-         patch("src.video_synthesizer.render_motion_video") as mock_local:
-        res = await generate_presenter_video(persona, vox, out_fv, brief, prefer_ai_diffusion=True)
-
-    mock_fv.assert_called_once()
-    mock_local.assert_not_called()
-    assert res == out_fv
-    assert out_fv.exists() and out_fv.stat().st_size > 1000
-
-    # Case B: FreeVideo returns False (unreachable) -> falls back seamlessly to local engine
-    out_fb = tmp_path / "tier15_fallback.mp4"
+    persona = get_persona_by_id("sam_altman")  # legacy id resolves to a lab theme
+    assert persona["is_real_person"] is False
+    brief = {"title": "Policy Test", "hook_narration": "OpenAI shipped a thing.", "body_narration": "Short clip."}
+    out = tmp_path / "policy.mp4"
 
     def _fake_local_render(directive, audio_path, output_video_path, fps=30, persona=None, spoken_script=""):
         Path(output_video_path).write_bytes(b"1" * 20000)
 
-    with patch("src.freevideo_client.generate_freevideo_clip", return_value=False) as mock_fv_fail, \
-         patch("src.ai_video_engine._generate_echomimic_video", return_value=False), \
-         patch("src.video_synthesizer.render_motion_video", side_effect=_fake_local_render) as mock_local_fb:
-        res_fb = await generate_presenter_video(persona, vox, out_fb, brief, prefer_ai_diffusion=True)
+    with patch("src.freevideo_client.generate_freevideo_clip", return_value=False) as mock_fv, \
+         patch("src.video_synthesizer.render_motion_video", side_effect=_fake_local_render):
+        res = await generate_presenter_video(persona, vox, out, brief, prefer_ai_diffusion=True)
 
-    mock_fv_fail.assert_called_once()
-    mock_local_fb.assert_called_once()
-    assert res_fb == out_fb and out_fb.exists()
+    assert res == out and out.exists()
+    for call in mock_fv.call_args_list:
+        assert call.kwargs.get("ref_image") is None, "FreeVideo must never receive a portrait reference image"
+        assert call.kwargs.get("ref_audio") is None, "FreeVideo must never lip-sync narration to a face"
 
 
 def test_render_multi_scene_reel_broll_uses_freevideo_only_when_configured(monkeypatch, tmp_path):

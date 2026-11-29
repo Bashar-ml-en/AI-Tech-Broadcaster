@@ -1,11 +1,8 @@
 """
-AutoProdcaster - Photorealistic AI Video Presenter Engine
-Integrates free AI video generation & authentic archival keynote splicing:
-1. Tier 1: Authentic Archival Keynote Video Looping (Real 4K footage of CEO on stage)
-2. Tier 1.5 (Optional): Remote FreeVideo GPU Server (`/freevideo/agent/v1/*`, active ONLY when FREEVIDEO_URL + FREEVIDEO_TOKEN are configured)
-3. Tier 2: Local Multi-Scene Dynamic Storyboard with Optional FreeVideo / Stock / Procedural B-Roll
-4. Tier 3: EchoMimic / LivePortrait Audio-Driven Neural Video Diffusion (Hugging Face Spaces API)
-5. Tier 4: Local Full-Body Keynote Compositor with Active Arm Gesturing & Viseme Articulation (Zero-Downtime Fallback)
+AutoProdcaster - Faceless AI news reel engine.
+1. Multi-scene storyboard with optional FreeVideo (abstract b-roll only), stock or procedural b-roll
+2. Local faceless brand-anchor renderer (fallback)
+POLICY: no archival CEO footage, no photo animation, no lip-synced talking heads.
 """
 
 import os
@@ -77,135 +74,6 @@ def _transcode_to_broll(source_video: Path, output_path: Path, duration: float =
     except Exception as exc:
         logger.warning("Failed to transcode remote B-roll %s: %s", source_video.name, exc)
         return False
-
-
-def _mux_remote_video_with_audio(remote_video: Path, audio_path: Path, output_path: Path) -> bool:
-    """Standardize a remote FreeVideo CEO clip to 1080x1920 30fps and mux with mastered audio."""
-    if not remote_video.exists() or remote_video.stat().st_size == 0:
-        return False
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    duration = _get_audio_duration(audio_path)
-    cmd = [
-        ffmpeg_exe, "-y",
-        "-stream_loop", "-1",
-        "-i", str(remote_video),
-        "-i", str(audio_path),
-        "-t", f"{duration:.2f}",
-        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30",
-        "-map", "0:v:0",
-        "-map", "1:a:0",
-        "-c:v", "libx264",
-        "-pix_fmt", "yuv420p",
-        "-b:v", "4500k",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-shortest",
-        str(output_path),
-    ]
-    try:
-        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 1000
-    except Exception as exc:
-        logger.warning("Failed to mux remote FreeVideo clip %s: %s", remote_video.name, exc)
-        return False
-
-
-async def _generate_echomimic_video(
-    image_path: Path,
-    audio_path: Path,
-    output_path: Path,
-    space_name: str = ECHOMIMIC_DEFAULT_SPACE,
-    timeout_sec: float = 90.0
-) -> bool:
-    """
-    Call EchoMimic Hugging Face Space to generate an audio-synchronized photorealistic video.
-    """
-    logger.info("Attempting EchoMimic audio-driven neural video diffusion via Space '%s'...", space_name)
-
-    def _sync_echomimic():
-        client = Client(space_name, token=HF_TOKEN, verbose=False)
-        result = client.predict(
-            uploaded_img=handle_file(str(image_path)),
-            uploaded_audio=handle_file(str(audio_path)),
-            width=512,
-            height=512,
-            length=1200,
-            seed=420,
-            facemask_dilation_ratio=0.1,
-            facecrop_dilation_ratio=0.5,
-            context_frames=12,
-            context_overlap=3,
-            cfg=2.5,
-            steps=25,
-            sample_rate=16000,
-            fps=24,
-            device="cuda",
-            api_name="/generate_video"
-        )
-        return result
-
-    try:
-        loop = asyncio.get_running_loop()
-        res_video = await asyncio.wait_for(loop.run_in_executor(None, _sync_echomimic), timeout=timeout_sec)
-        if res_video and Path(res_video).exists() and Path(res_video).stat().st_size > 5000:
-            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-            # Transcode to 1080x1920 30fps vertical format
-            cmd = [
-                ffmpeg_exe, "-y",
-                "-i", str(res_video),
-                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-                "-r", "30",
-                "-c:v", "libx264",
-                "-pix_fmt", "yuv420p",
-                "-b:v", "4500k",
-                str(output_path)
-            ]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-            logger.info("EchoMimic neural video successfully generated: %s (%d bytes)", output_path.name, output_path.stat().st_size)
-            return True
-    except asyncio.TimeoutError:
-        logger.warning("EchoMimic Hugging Face Space timed out after %ds (queue busy)", timeout_sec)
-    except Exception as e:
-        logger.warning("EchoMimic video generation failed: %s", e)
-
-    return False
-
-
-def _render_archival_loop_video(
-    video_loop_path: Path,
-    audio_path: Path,
-    output_path: Path
-) -> bool:
-    """
-    Loop real archival 4K/HD keynote footage of the CEO walking/talking on stage
-    for the exact duration of the audio, and mux with the cloned speech track.
-    """
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    duration = _get_audio_duration(audio_path)
-    logger.info("Muxing real archival keynote footage for %s (%.1fs duration)...", video_loop_path.name, duration)
-
-    cmd = [
-        ffmpeg_exe, "-y",
-        "-stream_loop", "-1",
-        "-i", str(video_loop_path),
-        "-i", str(audio_path),
-        "-t", f"{duration:.2f}",
-        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-        "-c:v", "libx264",
-        "-pix_fmt", "yuv420p",
-        "-b:v", "4500k",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        str(output_path)
-    ]
-    try:
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        if output_path.exists() and output_path.stat().st_size > 10000:
-            logger.info("Archival keynote video successfully rendered: %s", output_path.name)
-            return True
-    except Exception as e:
-        logger.warning("Archival keynote video rendering failed: %s", e)
-    return False
 
 
 def _render_multi_scene_reel(
@@ -332,16 +200,14 @@ async def generate_presenter_video(
     prefer_ai_diffusion: bool = True
 ) -> Path:
     """
-    Main entry point for generating the CEO Presenter Reel.
+    Main entry point for generating a faceless news reel.
     Cascades through:
-    1. Tier 1: Real Archival Keynote Video Footage (if available in storage/assets/personas/videos/)
-    2. Tier 1.5 (Optional): Remote FreeVideo GPU Server (ONLY when FREEVIDEO_URL + FREEVIDEO_TOKEN configured)
-    3. Tier 2: Local Multi-Scene Dynamic Storyboard with Real/FreeVideo/Procedural B-Roll & Visual Themes
-    4. Tier 3: Audio-Driven Neural Video Diffusion via EchoMimic
-    5. Tier 4: Local FullBodyKeynotePresenter Classic Fallback
+    1. Multi-scene storyboard with b-roll and visual themes
+    2. Local faceless brand-anchor renderer (fallback)
+    No tier ever depicts, animates or voices a real person.
     """
     output_video_path.parent.mkdir(parents=True, exist_ok=True)
-    ceo_id = persona.get("id", "sundar_pichai")
+    ceo_id = persona.get("id", "default")
     headline = brief.get("title") or brief.get("headline") or ""
 
     # Mix voiceover with trending background music (includes EBU R128 loudness mastering)
@@ -359,58 +225,8 @@ async def generate_presenter_video(
     except Exception as mix_err:
         logger.warning("Audio mix error: %s; using raw voiceover.", mix_err)
 
-    # Tier 1: Check for real archival video loop
-    archival_video = VIDEOS_DIR / f"{ceo_id}_keynote_loop.mp4"
-    if archival_video.exists() and archival_video.stat().st_size > 50000:
-        success = _render_archival_loop_video(archival_video, audio_path, output_video_path)
-        if success and output_video_path.exists() and output_video_path.stat().st_size > 10000:
-            return output_video_path
-
-    # Tier 1.5 (Optional): Remote FreeVideo CEO generator (ONLY when configured & reachable)
-    if prefer_ai_diffusion:
-        try:
-            from src import freevideo_client
-            if freevideo_client.is_configured():
-                logger.info("Attempting Tier-1.5 FreeVideo remote CEO clip generation for %s...", ceo_id)
-                candidate_images = [
-                    FULLBODY_DIR / f"{ceo_id}_stage_center.png",
-                    FULLBODY_DIR / f"{ceo_id}_stage_center.jpg",
-                    PERSONAS_DIR / f"{ceo_id}.png",
-                    PERSONAS_DIR / persona.get("avatar_file", "sundar_pichai.png"),
-                ]
-                source_image = next((p for p in candidate_images if p.exists() and p.stat().st_size > 2000), None)
-                clip_seconds = max(4, min(15, int(round(_get_audio_duration(audio_path)))))
-                fv_prompt = freevideo_client.build_freevideo_ceo_prompt(
-                    brief=brief,
-                    persona=persona,
-                    has_audio_ref=True,
-                    seconds=clip_seconds,
-                )
-                raw_fv_path = output_video_path.with_name(f"temp_fv_ceo_{output_video_path.stem}.mp4")
-                try:
-                    loop = asyncio.get_running_loop()
-                    fv_ok = await loop.run_in_executor(
-                        None,
-                        lambda: freevideo_client.generate_freevideo_clip(
-                            fv_prompt,
-                            raw_fv_path,
-                            aspect="9:16",
-                            seconds=clip_seconds,
-                            ref_image=source_image,
-                            ref_audio=audio_path,
-                        ),
-                    )
-                    if fv_ok and raw_fv_path.exists() and raw_fv_path.stat().st_size > 1000:
-                        if _mux_remote_video_with_audio(raw_fv_path, audio_path, output_video_path):
-                            logger.info("Tier-1.5 FreeVideo CEO reel generated: %s", output_video_path.name)
-                            return output_video_path
-                finally:
-                    raw_fv_path.unlink(missing_ok=True)
-        except Exception as fv_err:
-            logger.warning(
-                "Tier-1.5 FreeVideo generation unavailable (%s); falling back to local Multi-Scene engine.",
-                fv_err,
-            )
+    # Policy: no talking-head tiers (archival CEO loops, FreeVideo/EchoMimic photo animation).
+    # The brand never animates or depicts real people.
 
     # Tier 2: Multi-Scene Dynamic Storyboard (The 3-Second Retention Rule)
     try:
@@ -421,27 +237,8 @@ async def generate_presenter_video(
     except Exception as multi_err:
         logger.warning("Multi-scene reel rendering failed: %s; proceeding down cascade.", multi_err)
 
-    # Tier 3: Audio-Driven Neural Video Diffusion via EchoMimic
-    if prefer_ai_diffusion:
-        candidate_images = [
-            FULLBODY_DIR / f"{ceo_id}_stage_center.png",
-            FULLBODY_DIR / f"{ceo_id}_stage_center.jpg",
-            PERSONAS_DIR / f"{ceo_id}.png",
-            PERSONAS_DIR / persona.get("avatar_file", "sundar_pichai.png")
-        ]
-        source_image = next((p for p in candidate_images if p.exists() and p.stat().st_size > 2000), None)
-        if source_image:
-            success = await _generate_echomimic_video(
-                image_path=source_image,
-                audio_path=audio_path,
-                output_path=output_video_path,
-                timeout_sec=50.0
-            )
-            if success and output_video_path.exists() and output_video_path.stat().st_size > 10000:
-                return output_video_path
-
-    # Tier 4: Classic FullBodyKeynotePresenter Fallback
-    logger.info("Falling back to local FullBodyKeynotePresenter engine for %s...", ceo_id)
+    # Fallback: local faceless brand-anchor renderer
+    logger.info("Falling back to local brand-anchor renderer for %s...", ceo_id)
     from src.video_synthesizer import render_motion_video
     render_motion_video(
         directive=brief,
