@@ -17,8 +17,9 @@ import json
 import logging
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, Header, Query, Body
@@ -91,6 +92,9 @@ SCHEDULE_INTERVAL_HOURS = int(os.getenv("SCHEDULE_INTERVAL_HOURS", "1"))
 SCHEDULE_STORY_MINUTES = int(os.getenv("SCHEDULE_STORY_MINUTES", "15"))
 SCHEDULE_REEL_MINUTES = int(os.getenv("SCHEDULE_REEL_MINUTES", "30"))
 SCHEDULE_POST_MINUTES = int(os.getenv("SCHEDULE_POST_MINUTES", "60"))
+SCHEDULE_ENGAGE_MINUTES = int(os.getenv("SCHEDULE_ENGAGE_MINUTES", "15"))
+SCHEDULE_INSIGHTS_HOURS = int(os.getenv("SCHEDULE_INSIGHTS_HOURS", "6"))
+ENABLE_CHRONO_SCHEDULER = os.getenv("ENABLE_CHRONO_SCHEDULER", "true").strip().lower() in ("true", "1", "yes", "on")
 
 # Global Sidecar Thread & Multi-Cadence State
 sidecar_running = False
@@ -100,6 +104,8 @@ last_scan_result: Optional[str] = None
 last_story_time: Optional[float] = None
 last_reel_time: Optional[float] = None
 last_post_time: Optional[float] = None
+last_engage_time: Optional[float] = None
+last_insights_time: Optional[float] = None
 pipeline_phase = "idle"  # idle | scraping | qualifying | directing | rendering | awaiting_hitl | broadcasting
 phase_timestamp = time.time()
 
@@ -519,8 +525,12 @@ def publish_dispatcher(post_record: Dict[str, Any]) -> Dict[str, Any]:
 
 def process_telegram_callback(cb: Dict[str, Any]):
     """Process callback query when user clicks an inline button on Telegram."""
+    data = str(cb.get("data") or "").strip()
+    if data.startswith("reply:"):
+        from src.telegram_reply_gate import handle_reply_callback
+        return handle_reply_callback(cb)
+
     query_id = cb.get("id")
-    data = cb.get("data", "")
     from_user = cb.get("from", {}).get("first_name") or cb.get("from", {}).get("username", "Editor")
     chat_id = cb.get("message", {}).get("chat", {}).get("id")
     msg_id = cb.get("message", {}).get("message_id")
@@ -631,6 +641,14 @@ def update_telegram_message(chat_id: int, message_id: int, text: str):
 
 def process_telegram_message(msg: Dict[str, Any]):
     """Process incoming direct text commands and news URLs from Telegram."""
+    try:
+        from src.telegram_reply_gate import handle_reply_edit_message
+        edit_res = handle_reply_edit_message(msg)
+        if edit_res is not None:
+            return edit_res
+    except Exception as edit_err:
+        logger.warning("Reply edit message routing error: %s", edit_err)
+
     chat_id = msg.get("chat", {}).get("id")
     text = (msg.get("text") or "").strip()
     from_user = msg.get("from", {}).get("first_name") or msg.get("from", {}).get("username", "Editor")
@@ -709,6 +727,9 @@ def process_telegram_message(msg: Dict[str, Any]):
         return
 
     if text.startswith("http://") or text.startswith("https://"):
+        if "youtube.com" in lower or "youtu.be" in lower:
+            reply("⚠️ YouTube URLs are unsupported under the zero-YouTube policy.")
+            return
         reply(f"🔗 Processing primary source URL: {text}\nBroadcasting to {TELEGRAM_CHANNEL_ID} immediately...")
 
         def run_url_cycle():
@@ -818,21 +839,196 @@ def telegram_polling_worker():
         time.sleep(0.5)
 
 
-def sidecar_worker():
+def _chrono_gate_allows(
+    format_type: str,
+    now_ts: float,
+    last_ts: Optional[float],
+    interval_minutes: int,
+) -> Tuple[bool, str]:
     """
-    Multi-Cadence Autonomous Broadcaster Sidecar Loop.
-    Executes tiered autonomous generation cycles:
-    - ⚡ Stories: every 15 minutes (SCHEDULE_STORY_MINUTES)
-    - 🎬 Reels: every 30 minutes / half hour (SCHEDULE_REEL_MINUTES)
-    - 📰 Feed Posts: every 60 minutes / 1 hour (SCHEDULE_POST_MINUTES)
+    Determine whether `format_type` is due for autonomous execution, enforcing:
+    1. Minimum interval safety (`max(60, interval_minutes * 60)` seconds) so tests/loops never spin.
+    2. Optional `chrono_optimizer.is_peak_window(...)` / `next_slot(...)` gating when `ENABLE_CHRONO_SCHEDULER=true`.
     """
-    global sidecar_running, last_story_time, last_reel_time, last_post_time
+    min_interval_sec = max(60, int(interval_minutes) * 60)
+    if last_ts is not None and (now_ts - last_ts) < min_interval_sec:
+        return False, "interval_not_elapsed"
+
+    chrono_enabled = os.getenv("ENABLE_CHRONO_SCHEDULER", "true").strip().lower() in ("true", "1", "yes", "on")
+    if not chrono_enabled:
+        return True, "chrono_disabled"
+
+    try:
+        from src.chrono_optimizer import is_peak_window, next_slot
+
+        raw_platforms = os.getenv("ENABLED_PLATFORMS", "facebook,instagram,threads,tiktok")
+        platforms = [
+            p.strip().lower()
+            for p in raw_platforms.split(",")
+            if p.strip().lower() in ("facebook", "instagram", "threads", "tiktok", "x")
+        ]
+        if not platforms:
+            platforms = ["instagram"]
+
+        now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        if any(is_peak_window(p, format_type=format_type, now=now_dt) for p in platforms):
+            return True, "peak_window"
+
+        nxt = next_slot(platforms[0], format_type=format_type, now=now_dt)
+        max_defer_sec = max(min_interval_sec * 4, 4 * 3600)
+        if last_ts is not None and (now_ts - last_ts) >= max_defer_sec:
+            return True, f"max_defer_fallback(next_slot={nxt.isoformat()})"
+        return False, f"deferred_until_{nxt.isoformat()}"
+    except Exception as exc:
+        logger.debug("Chrono scheduler check failed open for %s: %s", format_type, exc)
+        return True, "chrono_fallback_open"
+
+
+def run_sidecar_tick(now: Optional[float] = None) -> Dict[str, Any]:
+    """
+    Execute one multi-cadence scheduling evaluation tick:
+    - Story (15m), Reel (30m), Post (60m) with chrono_optimizer peak gating
+    - Community engagement ingest + Telegram HITL card dispatch (15m, never auto-reply)
+    - Insights collection + Repair cycle + Cloud sync (6h)
+    """
+    global last_story_time, last_reel_time, last_post_time
+    global last_engage_time, last_insights_time
     global pipeline_phase, phase_timestamp, last_scan_time, last_scan_result
     from src.pipeline import execute_broadcast_cycle
 
+    now_ts = now if now is not None else time.time()
+    outcome: Dict[str, Any] = {
+        "story": None,
+        "reel": None,
+        "post": None,
+        "engage": None,
+        "insights": None,
+    }
+
+    # 1. Story Cadence
+    story_allowed, story_reason = _chrono_gate_allows("story", now_ts, last_story_time, SCHEDULE_STORY_MINUTES)
+    if story_allowed:
+        try:
+            logger.info("Executing scheduled Story cycle (every %s mins, gate=%s)...", SCHEDULE_STORY_MINUTES, story_reason)
+            pipeline_phase = "directing"
+            phase_timestamp = time.time()
+            story_res = execute_broadcast_cycle(target_format="story")
+            last_scan_result = f"Story #{story_res.get('post_id')} staged" if story_res else "Story: no new stories"
+            outcome["story"] = story_res or {"status": "no_new_stories"}
+        except Exception as e:
+            logger.exception("Story cycle error: %s", e)
+            last_scan_result = f"Story error: {str(e)[:40]}"
+            outcome["story"] = {"status": "error", "error": str(e)}
+        finally:
+            last_story_time = time.time()
+            last_scan_time = last_story_time
+            pipeline_phase = "idle"
+    elif story_reason.startswith("deferred_until_"):
+        logger.debug("Story cycle deferred by chrono_optimizer: %s", story_reason)
+
+    # 2. Reel Cadence
+    now_ts = now if now is not None else time.time()
+    reel_allowed, reel_reason = _chrono_gate_allows("reel", now_ts, last_reel_time, SCHEDULE_REEL_MINUTES)
+    if reel_allowed:
+        try:
+            logger.info("Executing scheduled Reel cycle (every %s mins, gate=%s)...", SCHEDULE_REEL_MINUTES, reel_reason)
+            pipeline_phase = "directing"
+            phase_timestamp = time.time()
+            reel_res = execute_broadcast_cycle(target_format="reel")
+            last_scan_result = f"Reel #{reel_res.get('post_id')} staged" if reel_res else "Reel: no new stories"
+            outcome["reel"] = reel_res or {"status": "no_new_stories"}
+        except Exception as e:
+            logger.exception("Reel cycle error: %s", e)
+            last_scan_result = f"Reel error: {str(e)[:40]}"
+            outcome["reel"] = {"status": "error", "error": str(e)}
+        finally:
+            last_reel_time = time.time()
+            last_scan_time = last_reel_time
+            pipeline_phase = "idle"
+    elif reel_reason.startswith("deferred_until_"):
+        logger.debug("Reel cycle deferred by chrono_optimizer: %s", reel_reason)
+
+    # 3. Post Cadence
+    now_ts = now if now is not None else time.time()
+    post_allowed, post_reason = _chrono_gate_allows("post", now_ts, last_post_time, SCHEDULE_POST_MINUTES)
+    if post_allowed:
+        try:
+            logger.info("Executing scheduled Feed Post cycle (every %s mins, gate=%s)...", SCHEDULE_POST_MINUTES, post_reason)
+            pipeline_phase = "directing"
+            phase_timestamp = time.time()
+            post_res = execute_broadcast_cycle(target_format="post")
+            last_scan_result = f"Feed Post #{post_res.get('post_id')} staged" if post_res else "Post: no new stories"
+            outcome["post"] = post_res or {"status": "no_new_stories"}
+        except Exception as e:
+            logger.exception("Feed Post cycle error: %s", e)
+            last_scan_result = f"Post error: {str(e)[:40]}"
+            outcome["post"] = {"status": "error", "error": str(e)}
+        finally:
+            last_post_time = time.time()
+            last_scan_time = last_post_time
+            pipeline_phase = "idle"
+    elif post_reason.startswith("deferred_until_"):
+        logger.debug("Post cycle deferred by chrono_optimizer: %s", post_reason)
+
+    # 4. Community Engagement Cadence (every 15m, strictly pending + Telegram approval)
+    now_ts = now if now is not None else time.time()
+    engage_interval_sec = max(60, int(SCHEDULE_ENGAGE_MINUTES) * 60)
+    if last_engage_time is None or (now_ts - last_engage_time >= engage_interval_sec):
+        try:
+            from src.community_engine import ingest_and_queue_comments
+            from src.telegram_reply_gate import send_pending_reply_cards
+
+            ingest_res = ingest_and_queue_comments(allow_simulated=False)
+            cards = send_pending_reply_cards()
+            outcome["engage"] = {"ingest": ingest_res, "cards_count": len(cards)}
+        except Exception as e:
+            logger.warning("Scheduled community engagement cycle error: %s", e)
+            outcome["engage"] = {"status": "error", "error": str(e)}
+        finally:
+            last_engage_time = time.time()
+
+    # 5. Insights Collection + Repair Cycle + Cloud State Sync (every 6h)
+    now_ts = now if now is not None else time.time()
+    insights_interval_sec = max(300, int(SCHEDULE_INSIGHTS_HOURS) * 3600)
+    if last_insights_time is None or (now_ts - last_insights_time >= insights_interval_sec):
+        try:
+            from src.insights_collector import collect_recent_insights
+            from src.repair_engine import run_repair_cycle
+            from src.r2_storage import sync_state_to_cloud
+
+            ins_res = collect_recent_insights()
+            rep_res = run_repair_cycle()
+            sync_res = sync_state_to_cloud()
+            outcome["insights"] = {"insights": ins_res, "repair": rep_res, "cloud_sync": sync_res}
+        except Exception as e:
+            logger.warning("Scheduled insights/repair/sync cycle error: %s", e)
+            outcome["insights"] = {"status": "error", "error": str(e)}
+        finally:
+            last_insights_time = time.time()
+
+    return outcome
+
+
+def sidecar_worker():
+    """
+    Multi-Cadence Autonomous Broadcaster Sidecar Loop.
+    Executes tiered autonomous generation, community approval queueing, and insights/repair cycles:
+    - Stories: every 15 minutes (SCHEDULE_STORY_MINUTES)
+    - Reels: every 30 minutes (SCHEDULE_REEL_MINUTES)
+    - Feed Posts: every 60 minutes (SCHEDULE_POST_MINUTES)
+    - Community Engagement (HITL Telegram cards only): every 15 minutes (SCHEDULE_ENGAGE_MINUTES)
+    - Insights + Repair + Cloud Sync: every 6 hours (SCHEDULE_INSIGHTS_HOURS)
+    """
+    global sidecar_running, last_story_time, last_reel_time, last_post_time
+    global last_engage_time, last_insights_time
+
     logger.info(
-        "Autonomous Multi-Cadence Sidecar activated: Story (%sm), Reel (%sm), Post (%sm)",
-        SCHEDULE_STORY_MINUTES, SCHEDULE_REEL_MINUTES, SCHEDULE_POST_MINUTES
+        "Autonomous Multi-Cadence Sidecar activated: Story (%sm), Reel (%sm), Post (%sm), Engage (%sm), Insights (%sh)",
+        SCHEDULE_STORY_MINUTES,
+        SCHEDULE_REEL_MINUTES,
+        SCHEDULE_POST_MINUTES,
+        SCHEDULE_ENGAGE_MINUTES,
+        SCHEDULE_INSIGHTS_HOURS,
     )
 
     # Stagger initial triggers smoothly on startup
@@ -843,60 +1039,13 @@ def sidecar_worker():
         last_reel_time = init_now - (SCHEDULE_REEL_MINUTES * 60) + 90
     if last_post_time is None:
         last_post_time = init_now - (SCHEDULE_POST_MINUTES * 60) + 240
+    if last_engage_time is None:
+        last_engage_time = init_now - (SCHEDULE_ENGAGE_MINUTES * 60) + 120
+    if last_insights_time is None:
+        last_insights_time = init_now - (SCHEDULE_INSIGHTS_HOURS * 3600) + 300
 
     while sidecar_running:
-        now = time.time()
-
-        # 1. Check Story Cadence (every 15 mins)
-        if last_story_time is None or (now - last_story_time >= SCHEDULE_STORY_MINUTES * 60):
-            try:
-                logger.info("Executing scheduled Story cycle (every %s mins)...", SCHEDULE_STORY_MINUTES)
-                pipeline_phase = "directing"
-                phase_timestamp = time.time()
-                story_res = execute_broadcast_cycle(target_format="story")
-                last_scan_result = f"Story #{story_res.get('post_id')} staged" if story_res else "Story: no new stories"
-            except Exception as e:
-                logger.exception("Story cycle error: %s", e)
-                last_scan_result = f"Story error: {str(e)[:40]}"
-            finally:
-                last_story_time = time.time()
-                last_scan_time = last_story_time
-                pipeline_phase = "idle"
-
-        # 2. Check Reel Cadence (every 30 mins)
-        now = time.time()
-        if last_reel_time is None or (now - last_reel_time >= SCHEDULE_REEL_MINUTES * 60):
-            try:
-                logger.info("Executing scheduled Reel cycle (every %s mins)...", SCHEDULE_REEL_MINUTES)
-                pipeline_phase = "directing"
-                phase_timestamp = time.time()
-                reel_res = execute_broadcast_cycle(target_format="reel")
-                last_scan_result = f"Reel #{reel_res.get('post_id')} staged" if reel_res else "Reel: no new stories"
-            except Exception as e:
-                logger.exception("Reel cycle error: %s", e)
-                last_scan_result = f"Reel error: {str(e)[:40]}"
-            finally:
-                last_reel_time = time.time()
-                last_scan_time = last_reel_time
-                pipeline_phase = "idle"
-
-        # 3. Check Post Cadence (every 60 mins)
-        now = time.time()
-        if last_post_time is None or (now - last_post_time >= SCHEDULE_POST_MINUTES * 60):
-            try:
-                logger.info("Executing scheduled Feed Post cycle (every %s mins)...", SCHEDULE_POST_MINUTES)
-                pipeline_phase = "directing"
-                phase_timestamp = time.time()
-                post_res = execute_broadcast_cycle(target_format="post")
-                last_scan_result = f"Feed Post #{post_res.get('post_id')} staged" if post_res else "Post: no new stories"
-            except Exception as e:
-                logger.exception("Feed Post cycle error: %s", e)
-                last_scan_result = f"Post error: {str(e)[:40]}"
-            finally:
-                last_post_time = time.time()
-                last_scan_time = last_post_time
-                pipeline_phase = "idle"
-
+        run_sidecar_tick()
         time.sleep(10)
 
 
@@ -1005,12 +1154,19 @@ def get_system_status():
         "story_interval_min": SCHEDULE_STORY_MINUTES,
         "reel_interval_min": SCHEDULE_REEL_MINUTES,
         "post_interval_min": SCHEDULE_POST_MINUTES,
+        "engage_interval_min": SCHEDULE_ENGAGE_MINUTES,
+        "insights_interval_hours": SCHEDULE_INSIGHTS_HOURS,
+        "chrono_scheduler_enabled": os.getenv("ENABLE_CHRONO_SCHEDULER", "true").strip().lower() in ("true", "1", "yes", "on"),
         "last_story_time": last_story_time,
         "last_reel_time": last_reel_time,
         "last_post_time": last_post_time,
+        "last_engage_time": last_engage_time,
+        "last_insights_time": last_insights_time,
         "next_story_sec": calc_next_sec(last_story_time, SCHEDULE_STORY_MINUTES),
         "next_reel_sec": calc_next_sec(last_reel_time, SCHEDULE_REEL_MINUTES),
         "next_post_sec": calc_next_sec(last_post_time, SCHEDULE_POST_MINUTES),
+        "next_engage_sec": calc_next_sec(last_engage_time, SCHEDULE_ENGAGE_MINUTES),
+        "next_insights_sec": calc_next_sec(last_insights_time, SCHEDULE_INSIGHTS_HOURS * 60),
     }
 
     return {
@@ -1230,13 +1386,21 @@ async def telegram_webhook(request: Request):
     """Direct webhook endpoint for receiving Telegram updates in serverless Vercel environments."""
     try:
         data = await request.json()
+        resp_payload: Dict[str, Any] = {"ok": True}
         cb = data.get("callback_query")
         if cb:
-            process_telegram_callback(cb)
+            cb_data = str(cb.get("data") or "").strip()
+            if cb_data.startswith("reply:"):
+                from src.telegram_reply_gate import handle_reply_callback
+                resp_payload["reply_callback"] = handle_reply_callback(cb)
+            else:
+                process_telegram_callback(cb)
         msg = data.get("message")
         if msg:
-            process_telegram_message(msg)
-        return {"ok": True}
+            msg_res = process_telegram_message(msg)
+            if msg_res is not None:
+                resp_payload["reply_edit"] = msg_res
+        return resp_payload
     except Exception as e:
         logger.warning("Telegram webhook error: %s", e)
         return {"ok": False, "error": str(e)}

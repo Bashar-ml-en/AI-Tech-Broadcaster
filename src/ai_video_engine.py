@@ -2,8 +2,10 @@
 AutoProdcaster - Photorealistic AI Video Presenter Engine
 Integrates free AI video generation & authentic archival keynote splicing:
 1. Tier 1: Authentic Archival Keynote Video Looping (Real 4K footage of CEO on stage)
-2. Tier 2: EchoMimic / LivePortrait Audio-Driven Neural Video Diffusion (Hugging Face Spaces API)
-3. Tier 3: Local Full-Body Keynote Compositor with Active Arm Gesturing & Viseme Articulation (Zero-Downtime Fallback)
+2. Tier 1.5 (Optional): Remote FreeVideo GPU Server (`/freevideo/agent/v1/*`, active ONLY when FREEVIDEO_URL + FREEVIDEO_TOKEN are configured)
+3. Tier 2: Local Multi-Scene Dynamic Storyboard with Optional FreeVideo / Stock / Procedural B-Roll
+4. Tier 3: EchoMimic / LivePortrait Audio-Driven Neural Video Diffusion (Hugging Face Spaces API)
+5. Tier 4: Local Full-Body Keynote Compositor with Active Arm Gesturing & Viseme Articulation (Zero-Downtime Fallback)
 """
 
 import os
@@ -50,6 +52,62 @@ def _get_audio_duration(audio_path: Path) -> float:
             except Exception:
                 break
     return 15.0
+
+
+def _transcode_to_broll(source_video: Path, output_path: Path, duration: float = 6.0) -> bool:
+    """Format a remote video clip to 1080x1920 30fps yuv420p silent B-roll for concat."""
+    if not source_video.exists() or source_video.stat().st_size == 0:
+        return False
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe, "-y",
+        "-i", str(source_video),
+        "-t", f"{duration:.2f}",
+        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30",
+        "-an",
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-preset", "veryfast",
+        "-b:v", "4000k",
+        str(output_path),
+    ]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 1000
+    except Exception as exc:
+        logger.warning("Failed to transcode remote B-roll %s: %s", source_video.name, exc)
+        return False
+
+
+def _mux_remote_video_with_audio(remote_video: Path, audio_path: Path, output_path: Path) -> bool:
+    """Standardize a remote FreeVideo CEO clip to 1080x1920 30fps and mux with mastered audio."""
+    if not remote_video.exists() or remote_video.stat().st_size == 0:
+        return False
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    duration = _get_audio_duration(audio_path)
+    cmd = [
+        ffmpeg_exe, "-y",
+        "-stream_loop", "-1",
+        "-i", str(remote_video),
+        "-i", str(audio_path),
+        "-t", f"{duration:.2f}",
+        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30",
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-b:v", "4500k",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-shortest",
+        str(output_path),
+    ]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 1000
+    except Exception as exc:
+        logger.warning("Failed to mux remote FreeVideo clip %s: %s", remote_video.name, exc)
+        return False
 
 
 async def _generate_echomimic_video(
@@ -159,7 +217,7 @@ def _render_multi_scene_reel(
     """
     Renders a dynamic, multi-scene vertical reel obeying the 3-Second Retention Rule:
     - Scene 1 (0.0s - 3.5s): Dramatic Hook Scene with Keynote Presenter & Push-In.
-    - Scene 2 (3.5s - 9.5s): Real High-Def B-Roll Cutaway (Pexels / Tech Procedural).
+    - Scene 2 (3.5s - 9.5s): High-Def B-Roll Cutaway (Optional Remote FreeVideo -> Pexels -> Tech Procedural).
     - Scene 3 (9.5s - End): Technical Architecture & Call-to-Action Return.
     """
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -178,6 +236,8 @@ def _render_multi_scene_reel(
 
     # 1. Render the base presenter track for the full duration
     base_presenter_path = staging_dir / f"temp_base_presenter_{timestamp}.mp4"
+    broll_clip_path = staging_dir / f"temp_broll_scene2_{timestamp}.mp4"
+    fv_broll_raw = staging_dir / f"temp_fv_broll_{timestamp}.mp4"
     try:
         render_motion_video(
             directive=brief,
@@ -190,10 +250,32 @@ def _render_multi_scene_reel(
         if not base_presenter_path.exists() or base_presenter_path.stat().st_size < 10000:
             return False
 
-        # 2. Extract B-roll clip for Scene 2 (6.0s duration)
-        broll_clip_path = staging_dir / f"temp_broll_scene2_{timestamp}.mp4"
+        # 2. Extract B-roll clip for Scene 2 (6.0s duration):
+        #    Try optional remote FreeVideo ONLY when configured; otherwise use Pexels/Procedural.
         keywords = extract_broll_keywords(f"{headline} {body}")
-        get_or_create_broll_clip(theme=style, keywords=keywords, output_path=broll_clip_path, duration=6.0)
+        broll_ready = False
+        try:
+            from src import freevideo_client
+            if freevideo_client.is_configured():
+                broll_prompt = f"{headline}. Visual focus: {', '.join(keywords)} in {style} studio lighting"
+                logger.info("Attempting optional FreeVideo Scene-2 B-roll generation...")
+                if freevideo_client.generate_freevideo_clip(
+                    broll_prompt,
+                    fv_broll_raw,
+                    aspect="9:16",
+                    seconds=6,
+                ):
+                    if _transcode_to_broll(fv_broll_raw, broll_clip_path, duration=6.0):
+                        broll_ready = True
+                        logger.info("FreeVideo Scene-2 B-roll ready: %s", broll_clip_path.name)
+        except Exception as fv_broll_err:
+            logger.warning(
+                "Optional FreeVideo Scene-2 B-roll unavailable (%s); falling back to local/stock B-roll.",
+                fv_broll_err,
+            )
+
+        if not broll_ready:
+            get_or_create_broll_clip(theme=style, keywords=keywords, output_path=broll_clip_path, duration=6.0)
 
         if not broll_clip_path.exists() or broll_clip_path.stat().st_size < 1000:
             return False
@@ -235,10 +317,9 @@ def _render_multi_scene_reel(
     except Exception as e:
         logger.warning("Multi-scene reel rendering failed: %s", e)
     finally:
-        if base_presenter_path.exists():
-            base_presenter_path.unlink(missing_ok=True)
-        if 'broll_clip_path' in locals() and broll_clip_path.exists():
-            broll_clip_path.unlink(missing_ok=True)
+        base_presenter_path.unlink(missing_ok=True)
+        broll_clip_path.unlink(missing_ok=True)
+        fv_broll_raw.unlink(missing_ok=True)
 
     return False
 
@@ -254,15 +335,16 @@ async def generate_presenter_video(
     Main entry point for generating the CEO Presenter Reel.
     Cascades through:
     1. Tier 1: Real Archival Keynote Video Footage (if available in storage/assets/personas/videos/)
-    2. Tier 2: SOTA Multi-Scene Dynamic Storyboard with Real B-Roll & Visual Themes
-    3. Tier 3: Audio-Driven Neural Video Diffusion via EchoMimic
-    4. Tier 4: Local FullBodyKeynotePresenter Classic Fallback
+    2. Tier 1.5 (Optional): Remote FreeVideo GPU Server (ONLY when FREEVIDEO_URL + FREEVIDEO_TOKEN configured)
+    3. Tier 2: Local Multi-Scene Dynamic Storyboard with Real/FreeVideo/Procedural B-Roll & Visual Themes
+    4. Tier 3: Audio-Driven Neural Video Diffusion via EchoMimic
+    5. Tier 4: Local FullBodyKeynotePresenter Classic Fallback
     """
     output_video_path.parent.mkdir(parents=True, exist_ok=True)
     ceo_id = persona.get("id", "sundar_pichai")
     headline = brief.get("title") or brief.get("headline") or ""
 
-    # Mix voiceover with trending background music
+    # Mix voiceover with trending background music (includes EBU R128 loudness mastering)
     from src.audio_music_engine import mix_voiceover_with_music
     balanced_audio = audio_path.with_name(f"balanced_{audio_path.stem}.mp3")
     try:
@@ -283,6 +365,52 @@ async def generate_presenter_video(
         success = _render_archival_loop_video(archival_video, audio_path, output_video_path)
         if success and output_video_path.exists() and output_video_path.stat().st_size > 10000:
             return output_video_path
+
+    # Tier 1.5 (Optional): Remote FreeVideo CEO generator (ONLY when configured & reachable)
+    if prefer_ai_diffusion:
+        try:
+            from src import freevideo_client
+            if freevideo_client.is_configured():
+                logger.info("Attempting Tier-1.5 FreeVideo remote CEO clip generation for %s...", ceo_id)
+                candidate_images = [
+                    FULLBODY_DIR / f"{ceo_id}_stage_center.png",
+                    FULLBODY_DIR / f"{ceo_id}_stage_center.jpg",
+                    PERSONAS_DIR / f"{ceo_id}.png",
+                    PERSONAS_DIR / persona.get("avatar_file", "sundar_pichai.png"),
+                ]
+                source_image = next((p for p in candidate_images if p.exists() and p.stat().st_size > 2000), None)
+                clip_seconds = max(4, min(15, int(round(_get_audio_duration(audio_path)))))
+                fv_prompt = freevideo_client.build_freevideo_ceo_prompt(
+                    brief=brief,
+                    persona=persona,
+                    has_audio_ref=True,
+                    seconds=clip_seconds,
+                )
+                raw_fv_path = output_video_path.with_name(f"temp_fv_ceo_{output_video_path.stem}.mp4")
+                try:
+                    loop = asyncio.get_running_loop()
+                    fv_ok = await loop.run_in_executor(
+                        None,
+                        lambda: freevideo_client.generate_freevideo_clip(
+                            fv_prompt,
+                            raw_fv_path,
+                            aspect="9:16",
+                            seconds=clip_seconds,
+                            ref_image=source_image,
+                            ref_audio=audio_path,
+                        ),
+                    )
+                    if fv_ok and raw_fv_path.exists() and raw_fv_path.stat().st_size > 1000:
+                        if _mux_remote_video_with_audio(raw_fv_path, audio_path, output_video_path):
+                            logger.info("Tier-1.5 FreeVideo CEO reel generated: %s", output_video_path.name)
+                            return output_video_path
+                finally:
+                    raw_fv_path.unlink(missing_ok=True)
+        except Exception as fv_err:
+            logger.warning(
+                "Tier-1.5 FreeVideo generation unavailable (%s); falling back to local Multi-Scene engine.",
+                fv_err,
+            )
 
     # Tier 2: Multi-Scene Dynamic Storyboard (The 3-Second Retention Rule)
     try:

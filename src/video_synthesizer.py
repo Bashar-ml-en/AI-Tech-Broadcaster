@@ -12,6 +12,7 @@ multi-scene holographic graphics, and word-by-word highlighted kinetic subtitles
 import os
 import re
 import sys
+import json
 import math
 import time
 import asyncio
@@ -36,6 +37,7 @@ from src.persona_manager import (
     PORTRAITS_DIR,
 )
 from src.google_veo_client import generate_veo_broll
+from src.style_rotator import STYLE_THEMES, get_style_theme
 
 STAGING_DIR = ROOT_DIR / "storage" / "staging"
 STAGING_DIR.mkdir(parents=True, exist_ok=True)
@@ -607,6 +609,8 @@ def draw_kinetic_subtitles(
     y_pos: int,
     accent_color: Tuple[int, int, int],
     font_sub: ImageFont.ImageFont,
+    bg_color: Tuple[int, int, int] = (8, 12, 24),
+    active_text_color: Tuple[int, int, int] = (255, 255, 255),
 ):
     """
     Render viral TikTok/Reels word-by-word highlighted kinetic subtitles.
@@ -629,7 +633,7 @@ def draw_kinetic_subtitles(
     draw.rounded_rectangle(
         [(22, y_pos - 8), (width - 22, y_pos + (68 if line2 else 38))],
         radius=14,
-        fill=(8, 12, 24),
+        fill=bg_color,
         outline=accent_color,
         width=1,
     )
@@ -657,12 +661,70 @@ def draw_kinetic_subtitles(
                     radius=6,
                     fill=accent_color,
                 )
-                draw.text((curr_x, ly), w_up, fill=(255, 255, 255), font=font_sub)
+                draw.text((curr_x, ly), w_up, fill=active_text_color, font=font_sub)
             elif global_in_chunk < active_in_chunk:
                 draw.text((curr_x, ly), w_up, fill=(226, 232, 240), font=font_sub)
             else:
                 draw.text((curr_x, ly), w_up, fill=(148, 163, 184), font=font_sub)
             curr_x += ww + space_w
+
+
+def _build_stage_tint_overlay(
+    width: int,
+    height: int,
+    theme: Dict[str, Any],
+) -> Tuple[Image.Image, Image.Image]:
+    """
+    Precompute a stabilized atmospheric stage backdrop tint layer + soft radial mask.
+    Tints the outer stage atmosphere with `STYLE_THEMES[style]` while keeping the center
+    CEO presenter crisp and natural with ZERO frame shaking.
+    """
+    top_rgb = np.array(theme["bg_gradient_top"], dtype=np.float32)
+    tint_rgb = np.array(theme["stage_tint_rgb"], dtype=np.float32)
+    y_ratio = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None, None]
+    grad = top_rgb * (1.0 - y_ratio) + tint_rgb * y_ratio
+    tint_arr = np.broadcast_to(grad, (height, width, 3)).astype(np.uint8).copy()
+    tint_layer = Image.fromarray(tint_arr, mode="RGB")
+
+    # Gentle radial attenuation over presenter center so skin tones stay authentic
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    dx = (xx - width * 0.5) / max(1.0, width * 0.42)
+    dy = (yy - height * 0.48) / max(1.0, height * 0.36)
+    radial = np.clip(np.sqrt(dx * dx + dy * dy), 0.0, 1.0)
+    base_alpha = float(theme.get("stage_tint_alpha", 0.10))
+    alpha_grid = base_alpha * (0.30 + 0.70 * radial)
+    tint_mask = Image.fromarray(np.clip(alpha_grid * 255.0, 0, 255).astype(np.uint8), mode="L")
+    return tint_layer, tint_mask
+
+
+def _draw_themed_hud_card(
+    draw: ImageDraw.ImageDraw,
+    bbox: List[Tuple[int, int]],
+    theme: Dict[str, Any],
+    radius: int = 12,
+    width: int = 2,
+    outline_override: Optional[Tuple[int, int, int]] = None,
+):
+    """Draw a stabilized video HUD card styled according to `theme['hud_accent_style']`."""
+    (x0, y0), (x1, y1) = bbox
+    hud_fill = theme["hud_fill"]
+    hud_outline = outline_override or theme["hud_outline"]
+    hud_style = theme.get("hud_accent_style", "spotlight_glass")
+
+    if hud_style == "swiss_hairline":
+        draw.rounded_rectangle([(x0, y0), (x1, y1)], radius=max(4, radius // 2), fill=hud_fill, outline=hud_outline, width=1)
+        draw.rectangle([(x0 + 3, y0 + 6), (x0 + 6, y1 - 6)], fill=theme["hud_accent_rgb"])
+    elif hud_style == "neon_grid":
+        draw.rounded_rectangle([(x0, y0), (x1, y1)], radius=radius, fill=hud_fill, outline=hud_outline, width=width)
+        sec = theme["secondary_accent_rgb"]
+        arm = 12
+        draw.line([(x0, y0 + arm), (x0, y0), (x0 + arm, y0)], fill=sec, width=2)
+        draw.line([(x1 - arm, y1), (x1, y1), (x1, y1 - arm)], fill=sec, width=2)
+    elif hud_style == "broadcast_ticker":
+        draw.rounded_rectangle([(x0, y0), (x1, y1)], radius=max(6, radius - 2), fill=hud_fill, outline=hud_outline, width=width)
+        draw.rectangle([(x0 + 6, y0 + 1), (x1 - 6, y0 + 4)], fill=theme["accent_rgb"])
+    else:
+        draw.rounded_rectangle([(x0, y0), (x1, y1)], radius=radius, fill=hud_fill, outline=hud_outline, width=width)
 
 
 def render_motion_video(
@@ -677,6 +739,9 @@ def render_motion_video(
 ) -> str:
     """
     Render a 9:16 CEO Character Keynote Video across 4 dynamic animated scenes (upscaled to 1080x1920 30fps):
+    - Applies `STYLE_THEMES[directive.get("style", "keynote")]` to stage tint, HUD cards,
+      lower-third tag, and kinetic subtitle highlight color while keeping the CEO presenter
+      fully stabilized (zero box/head shaking).
     - Scene 1 (0% - 25%): Full Keynote Stage Reveal — Large animated CEO presenter center-stage + Executive Nameplate
     - Scene 2 (25% - 52%): Split-Screen Holographic Architecture Diagram + Live Speaking CEO Presenter
     - Scene 3 (52% - 78%): Live Animated SOTA Benchmark Radar & Metric Bars + Live Speaking CEO Presenter
@@ -684,6 +749,9 @@ def render_motion_video(
     """
     duration = get_audio_duration(audio_path)
     total_frames = max(fps * 8, int(duration * fps))
+
+    style_name = (directive.get("style") or "keynote").strip().lower()
+    theme = get_style_theme(style_name)
 
     raw_headline = directive.get("title") or directive.get("headline") or "Frontier AI Breakthrough"
     raw_hook = directive.get("hook_narration") or ""
@@ -703,13 +771,21 @@ def render_motion_video(
     script_words = spoken_script.split()
     audio_env = extract_audio_envelope(audio_path, total_frames, fps=fps)
 
-    # Pre-load CEO high-resolution portraits at the two stage sizes for fast 30fps rendering
-    mouth_ratio = persona.get("mouth_box_ratio", (0.37, 0.56, 0.63, 0.72))
-    accent_clr = persona.get("accent_color", (66, 133, 244))
-    sec_clr = persona.get("secondary_color", (99, 102, 241))
+    # Style-driven visual palette (keeps high-contrast HUD & caption aesthetics per style)
+    accent_clr = theme["hud_accent_rgb"]
+    sec_clr = theme["secondary_accent_rgb"]
+    hud_fill = theme["hud_fill"]
+    hud_outline = theme["hud_outline"]
+    hud_text = theme["hud_text_rgb"]
+    hud_muted = theme["hud_muted_rgb"]
+    caption_hi = theme["caption_highlight_rgb"]
+    caption_bg = theme["caption_bg_rgb"]
+    caption_fg = theme["caption_text_rgb"]
+    badge_label = theme["badge_label"]
+    lower_third_tag = theme["lower_third_tag"]
 
-    ceo_portrait_large = get_persona_portrait(persona, target_size=(464, 500))
-    ceo_portrait_split = get_persona_portrait(persona, target_size=(215, 255))
+    # Pre-compute stabilized atmospheric stage backdrop tint (zero per-frame shaking)
+    tint_layer, tint_mask = _build_stage_tint_overlay(width, height, theme)
 
     temp_raw_video = STAGING_DIR / f"temp_raw_{output_video_path.name}"
     writer = imageio_ffmpeg.write_frames(
@@ -735,10 +811,7 @@ def render_motion_video(
 
     logo_icon = get_circular_logo(size=32)
 
-    # Load authentic company keynote stage background (Google I/O Shoreline, OpenAI DevDay, NVIDIA GTC, etc.)
-    from src.persona_manager import get_persona_stage_background
-    stage_bg = get_persona_stage_background(persona, target_size=(width, height))
-
+    # Load authentic company keynote stage background & full-body CEO presenter
     from src.presenter_engine import FullBodyKeynotePresenter
     presenter_inst = FullBodyKeynotePresenter(persona, width=width, height=height)
 
@@ -750,7 +823,8 @@ def render_motion_video(
         amp = float(audio_env[f_idx]) if f_idx < len(audio_env) else 0.3
 
         # -------------------------------------------------------------
-        # 1. Base Stage Plate with Living Photorealistic Presenter & Head Dynamics
+        # 1. Base Stage Plate with Stabilized Photorealistic CEO Presenter
+        #    + Subtle Theme-Driven Stage Backdrop Tint (Zero Shaking)
         # -------------------------------------------------------------
         if progress < 0.26 or progress >= 0.78:
             pose_req = "GREETING" if progress < 0.26 else "INVITE"
@@ -758,30 +832,33 @@ def render_motion_video(
         else:
             img, finger_xy = presenter_inst.get_stage_plate("POINT", t=t, amp=amp)
 
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        img = Image.composite(tint_layer, img, tint_mask)
         draw = ImageDraw.Draw(img)
 
         # -------------------------------------------------------------
         # 2. Top Broadcast Header Bar
         # -------------------------------------------------------------
-        draw.rectangle([(0, 0), (width // 2, 5)], fill=accent_clr)
+        draw.rectangle([(0, 0), (width // 2, 5)], fill=theme["accent_rgb"])
         draw.rectangle([(width // 2, 0), (width, 5)], fill=sec_clr)
 
-        draw_card_with_shadow(draw, [(22, 12), (215, 50)], radius=12, fill=(15, 23, 42), outline=accent_clr, width=1)
+        draw_card_with_shadow(draw, [(22, 12), (230, 50)], radius=12, fill=hud_fill, outline=hud_outline, width=1)
         if logo_icon:
             img.paste(logo_icon, (30, 15), mask=logo_icon)
-        draw.text((70, 16), "ERA OF AI", fill=(255, 255, 255), font=font_brand)
-        draw.text((70, 33), f"{persona['lab'].upper()} KEYNOTE", fill=accent_clr, font=font_brand_sub)
+        draw.text((70, 16), "ERA OF AI", fill=hud_text, font=font_brand)
+        draw.text((70, 33), f"{persona['lab'].upper()} • {badge_label}", fill=accent_clr, font=font_brand_sub)
 
         # Live Speaking Indicator Pill
         live_pill = [(width - 195, 14), (width - 22, 48)]
-        draw.rounded_rectangle(live_pill, radius=16, fill=(15, 23, 42), outline=accent_clr, width=1)
+        draw.rounded_rectangle(live_pill, radius=16, fill=hud_fill, outline=hud_outline, width=1)
         dot_r = 6 if amp > 0.25 else 4
         draw.ellipse([(width - 180 - dot_r, 31 - dot_r), (width - 180 + dot_r, 31 + dot_r)], fill=(239, 68, 68))
-        draw.text((width - 166, 23), f"LIVE • {persona['name'].split()[0].upper()}", fill=(255, 255, 255), font=font_badge)
+        draw.text((width - 166, 23), f"LIVE • {persona['name'].split()[0].upper()}", fill=hud_text, font=font_badge)
 
         # Progress Timeline Bar
         bar_w = int((width - 44) * progress)
-        draw.rectangle([(22, 54), (width - 22, 58)], fill=(30, 41, 59))
+        draw.rectangle([(22, 54), (width - 22, 58)], fill=hud_fill)
         draw.rectangle([(22, 54), (22 + bar_w, 58)], fill=accent_clr)
 
         # -------------------------------------------------------------
@@ -792,8 +869,12 @@ def render_motion_video(
             # SCENE 1 (0-26%) & SCENE 4 (78-100%):
             # CENTER STAGE FULL-BODY KEYNOTE PRESENTER
             # =========================================================
-            scene_tag = "KEYNOTE STAGE // EXECUTIVE BRIEFING" if progress < 0.26 else "EXECUTIVE TAKEAWAY // LIVE DEBATE"
-            draw.rounded_rectangle([(22, 64), (300, 88)], radius=8, fill=(15, 23, 42), outline=accent_clr, width=1)
+            scene_tag = (
+                f"{badge_label} // EXECUTIVE BRIEFING"
+                if progress < 0.26
+                else f"{badge_label} // LIVE DEBATE"
+            )
+            draw.rounded_rectangle([(22, 64), (320, 88)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
             draw.text((32, 69), scene_tag, fill=accent_clr, font=font_badge)
 
             # Overhead Floating Headline Display (Placed cleanly above head)
@@ -801,38 +882,38 @@ def render_motion_video(
             hl_lines = wrap_text(hl_display, font_hl, width - 64, draw)
             yh = 94
             h_card_h = min(2, len(hl_lines)) * 24 + 10
-            draw.rounded_rectangle([(22, 90), (width - 22, 90 + h_card_h)], radius=10, fill=(11, 18, 34, 210), outline=(accent_clr[0], accent_clr[1], accent_clr[2], 180), width=1)
+            _draw_themed_hud_card(draw, [(22, 90), (width - 22, 90 + h_card_h)], theme, radius=10, width=1)
             for l_str in hl_lines[:2]:
                 draw.text((34, yh + 1), l_str, fill=(0, 0, 0), font=font_hl)
-                draw.text((33, yh), l_str, fill=(255, 255, 255), font=font_hl)
+                draw.text((33, yh), l_str, fill=hud_text, font=font_hl)
                 yh += 24
 
             # Broadcast Lower-Third Nameplate grounded at Stage Level (y = 735)
             lt_y = 735
-            draw.rounded_rectangle(
-                [(width // 2 - 215, lt_y), (width // 2 + 215, lt_y + 54)],
+            _draw_themed_hud_card(
+                draw,
+                [(width // 2 - 222, lt_y), (width // 2 + 222, lt_y + 54)],
+                theme,
                 radius=14,
-                fill=(10, 15, 28, 220),
-                outline=accent_clr,
                 width=2,
             )
-            draw.rectangle([(width // 2 - 205, lt_y + 10), (width // 2 - 199, lt_y + 44)], fill=accent_clr)
-            draw.text((width // 2 - 188, lt_y + 9), persona["name"].upper(), fill=(255, 255, 255), font=font_name)
-            draw.text((width // 2 - 188, lt_y + 32), f"{persona['title']}  •  Official Keynote Update", fill=(148, 163, 184), font=font_badge)
+            draw.rectangle([(width // 2 - 210, lt_y + 10), (width // 2 - 204, lt_y + 44)], fill=theme["accent_rgb"])
+            draw.text((width // 2 - 193, lt_y + 9), persona["name"].upper(), fill=hud_text, font=font_name)
+            draw.text((width // 2 - 193, lt_y + 32), f"{persona['title']}  •  {lower_third_tag}", fill=hud_muted, font=font_badge)
 
         elif progress < 0.52:
             # =========================================================
             # SCENE 2 (26-52%):
             # STAGE-LEFT PRESENTER POINTING AT HOLOGRAPHIC ARCHITECTURE
             # =========================================================
-            draw.rounded_rectangle([(22, 72), (320, 98)], radius=8, fill=(15, 23, 42), outline=accent_clr, width=1)
-            draw.text((34, 78), f"ARCHITECTURE BREAKDOWN // {persona['lab'].upper()}", fill=accent_clr, font=font_badge)
+            draw.rounded_rectangle([(22, 72), (336, 98)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
+            draw.text((34, 78), f"{badge_label} // {persona['lab'].upper()} ARCH", fill=accent_clr, font=font_badge)
 
             # Upper Holographic Architecture Screen on Stage Right
             screen_x0 = 250
             screen_x1 = width - 16
-            draw.rounded_rectangle([(screen_x0, 104), (screen_x1, 260)], radius=12, fill=(11, 18, 34, 220), outline=accent_clr, width=2)
-            draw.text((screen_x0 + 14, 114), "NEURAL PIPELINE & EXECUTION", fill=(255, 255, 255), font=font_badge)
+            _draw_themed_hud_card(draw, [(screen_x0, 104), (screen_x1, 260)], theme, radius=12, width=2)
+            draw.text((screen_x0 + 14, 114), "NEURAL PIPELINE & EXECUTION", fill=hud_text, font=font_badge)
 
             # 3-Node Neural Waveguide
             n1_x = screen_x0 + 38
@@ -851,16 +932,16 @@ def render_motion_video(
             ]
             for nx, nlabel, nclr in nodes_spec:
                 pulse_r = 14 + int(2 * abs(math.sin(t * 4 + nx)))
-                draw.ellipse([(nx - pulse_r, node_y - pulse_r), (nx + pulse_r, node_y + pulse_r)], fill=(15, 23, 42), outline=nclr, width=2)
+                draw.ellipse([(nx - pulse_r, node_y - pulse_r), (nx + pulse_r, node_y + pulse_r)], fill=hud_fill, outline=nclr, width=2)
                 draw.ellipse([(nx - 5, node_y - 5), (nx + 5, node_y + 5)], fill=nclr)
-                draw.text((nx - 16, node_y + 18), nlabel, fill=(226, 232, 240), font=font_small)
+                draw.text((nx - 16, node_y + 18), nlabel, fill=hud_text, font=font_small)
 
             draw.ellipse([(pkt_x - 5, node_y - 5), (pkt_x + 5, node_y + 5)], fill=(255, 255, 255))
 
             # Architecture Explanation Bullets inside Hologram
-            draw.text((screen_x0 + 14, 192), "• Parallel Test-Time Compute", fill=(226, 232, 240), font=font_small)
-            draw.text((screen_x0 + 14, 212), "• 2M Context Multi-Agent Verify", fill=(226, 232, 240), font=font_small)
-            draw.text((screen_x0 + 14, 232), "• 62% Lower Inference Latency", fill=(226, 232, 240), font=font_small)
+            draw.text((screen_x0 + 14, 192), "• Parallel Test-Time Compute", fill=hud_text, font=font_small)
+            draw.text((screen_x0 + 14, 212), "• 2M Context Multi-Agent Verify", fill=hud_text, font=font_small)
+            draw.text((screen_x0 + 14, 232), "• 62% Lower Inference Latency", fill=hud_text, font=font_small)
 
             # Active Target Coordinate (Core node target)
             target_xy = (n2_x, node_y)
@@ -878,13 +959,13 @@ def render_motion_video(
             # SCENE 3 (52-78%):
             # STAGE-LEFT PRESENTER POINTING AT LIVE BENCHMARK TELEMETRY
             # =========================================================
-            draw.rounded_rectangle([(22, 72), (320, 98)], radius=8, fill=(15, 23, 42), outline=(16, 185, 129), width=1)
-            draw.text((34, 78), "VERIFIED BENCHMARKS // LIVE TELEMETRY", fill=(16, 185, 129), font=font_badge)
+            draw.rounded_rectangle([(22, 72), (336, 98)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
+            draw.text((34, 78), f"{badge_label} // LIVE BENCHMARKS", fill=accent_clr, font=font_badge)
 
             screen_x0 = 250
             screen_x1 = width - 16
-            draw.rounded_rectangle([(screen_x0, 104), (screen_x1, 260)], radius=12, fill=(11, 18, 34, 220), outline=(16, 185, 129), width=2)
-            draw.text((screen_x0 + 14, 114), f"{persona['lab'].upper()} SOTA BENCHMARKS", fill=(255, 255, 255), font=font_badge)
+            _draw_themed_hud_card(draw, [(screen_x0, 104), (screen_x1, 260)], theme, radius=12, width=2)
+            draw.text((screen_x0 + 14, 114), f"{persona['lab'].upper()} SOTA BENCHMARKS", fill=hud_text, font=font_badge)
 
             scene_prog = min(1.0, max(0.1, (progress - 0.52) / 0.18))
             benchmarks = [
@@ -896,7 +977,7 @@ def render_motion_video(
             active_bench_y = 142
             for b_label, target_val, b_clr, b_delta, ym in benchmarks:
                 curr_val = target_val * scene_prog
-                draw.text((screen_x0 + 14, ym), b_label, fill=(226, 232, 240), font=font_small)
+                draw.text((screen_x0 + 14, ym), b_label, fill=hud_text, font=font_small)
                 draw.text((screen_x1 - 85, ym), b_delta, fill=b_clr, font=font_code)
                 draw.rounded_rectangle([(screen_x0 + 14, ym + 16), (screen_x1 - 14, ym + 26)], radius=5, fill=(30, 41, 59))
                 fill_w = max(10, int((screen_x1 - screen_x0 - 28) * curr_val))
@@ -928,17 +1009,19 @@ def render_motion_video(
             progress=progress,
             width=width,
             y_pos=812,
-            accent_color=accent_clr,
+            accent_color=caption_hi,
             font_sub=font_sub,
+            bg_color=caption_bg,
+            active_text_color=caption_fg,
         )
 
         # -------------------------------------------------------------
-        # 4. Executive Broadcast Footer with AIGC Compliance Badge
+        # 4. Executive Broadcast Footer with Style & AIGC Compliance Badge
         # -------------------------------------------------------------
         footer_box = [(22, height - 48), (width - 22, height - 14)]
-        draw.rounded_rectangle(footer_box, radius=10, fill=(15, 23, 42), outline=(51, 65, 85), width=1)
-        draw.text((34, height - 38), f"@{persona['lab'].replace(' ', '')}  •  @Eraof_Ai", fill=(255, 255, 255), font=font_small)
-        draw.text((width - 215, height - 38), "AI Executive Simulation • Full HD", fill=(148, 163, 184), font=font_small)
+        draw.rounded_rectangle(footer_box, radius=10, fill=hud_fill, outline=hud_outline, width=1)
+        draw.text((34, height - 38), f"@{persona['lab'].replace(' ', '')}  •  @Eraof_Ai", fill=hud_text, font=font_small)
+        draw.text((width - 245, height - 38), f"{badge_label} • AI Simulation • HD", fill=hud_muted, font=font_small)
 
         writer.send(np.array(img))
 

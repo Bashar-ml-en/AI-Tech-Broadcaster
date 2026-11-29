@@ -1,16 +1,17 @@
 """
-AutoProdcaster - Trending Background Music & Sidechain Audio Engine
-Manages viral background music tracks (Malaysia/SEA tech phonk, electro house, future groove, synthwave)
-and applies professional acoustic balancing & sidechain ducking to ensure the CEO voiceover
-remains crisp, resonant, and punchy while riding over an energetic, attractive beat.
+AutoProdcaster - Trending Background Music, Sidechain Audio Ducking & Broadcast Loudness Engine
+Manages viral background music tracks (Malaysia/SEA tech phonk, electro house, future groove, synthwave),
+applies acoustic balancing & sidechain ducking so the CEO voiceover remains crisp and punchy,
+and masters final output to EBU R128 / ITU-R BS.1770-4 broadcast loudness (-14 LUFS, -1.0 dBTP).
 """
 
-import os
-import sys
-import subprocess
 import logging
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
 
 import imageio_ffmpeg
 
@@ -40,6 +41,76 @@ def _get_audio_duration(audio_path: Path) -> float:
             except Exception:
                 break
     return 15.0
+
+
+def normalize_loudness_r128(
+    input_path: Path,
+    output_path: Path,
+    target_lufs: float = -14.0,
+    true_peak: float = -1.0,
+) -> bool:
+    """
+    Normalize audio to EBU R128 / ITU-R BS.1770-4 broadcast loudness using FFmpeg's
+    `loudnorm=I=-14:TP=-1.0:LRA=11` filter.
+
+    Safe for both distinct target paths and in-place normalization (`input_path == output_path`).
+    Returns True on success, False gracefully on missing file or FFmpeg failure.
+    """
+    src = Path(input_path)
+    dst = Path(output_path)
+    if not src.exists() or src.stat().st_size == 0:
+        logger.warning("Cannot normalize loudness: input file %s missing or empty.", src)
+        return False
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    in_place = src.resolve() == dst.resolve()
+    render_target = dst.with_name(f".r128_tmp_{dst.name}") if in_place else dst
+
+    suffix = dst.suffix.lower()
+    if suffix == ".mp3":
+        codec_args = ["-c:a", "libmp3lame", "-b:a", "192k"]
+    elif suffix == ".wav":
+        codec_args = ["-c:a", "pcm_s16le"]
+    else:
+        codec_args = ["-c:a", "aac", "-b:a", "192k"]
+
+    loudnorm_filter = f"loudnorm=I={target_lufs:g}:TP={true_peak:.1f}:LRA=11"
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-i", str(src),
+        "-af", loudnorm_filter,
+        *codec_args,
+        "-ar", "44100",
+        "-ac", "2",
+        str(render_target),
+    ]
+
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        if res.returncode == 0 and render_target.exists() and render_target.stat().st_size > 0:
+            if in_place:
+                os.replace(render_target, dst)
+            logger.info(
+                "Applied EBU R128 loudness normalization (I=%g LUFS, TP=%.1f dBTP) -> %s",
+                target_lufs,
+                true_peak,
+                dst.name,
+            )
+            return True
+        logger.warning(
+            "FFmpeg EBU R128 loudnorm exited with code %s for %s",
+            res.returncode,
+            src.name,
+        )
+    except Exception as exc:
+        logger.warning("FFmpeg EBU R128 loudnorm failed for %s: %s", src.name, exc)
+    finally:
+        if in_place and render_target.exists():
+            render_target.unlink(missing_ok=True)
+
+    return False
 
 
 def get_trending_music_track(
@@ -117,6 +188,8 @@ def mix_voiceover_with_music(
     2. Ducking: Music volume scaled to 14%-18% (music_volume=0.16, -22dB) so the CEO voice is loud and clear.
     3. Smooth Envelope: Music fades in gently over 0.5s and fades out over the last 0.8s.
     4. Speech Clarity: Vocal track boosted to 1.05 with dropout transition amix.
+    5. Broadcast Loudness Mastering: Normalizes mixed output to EBU R128 (-14 LUFS, -1.0 dBTP)
+       with graceful fallback to the raw balanced mix if normalization fails.
     """
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -164,6 +237,15 @@ def mix_voiceover_with_music(
     try:
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         if output_path.exists() and output_path.stat().st_size > 1000:
+            norm_tmp = output_path.with_name(f".norm_{output_path.name}")
+            try:
+                if normalize_loudness_r128(output_path, norm_tmp):
+                    if norm_tmp.exists() and norm_tmp.stat().st_size > 1000:
+                        os.replace(norm_tmp, output_path)
+            except Exception as norm_err:
+                logger.warning("EBU R128 loudness normalization skipped (%s); keeping raw balanced mix.", norm_err)
+            finally:
+                norm_tmp.unlink(missing_ok=True)
             logger.info("Successfully produced balanced audio master: %s (%d bytes)", output_path.name, output_path.stat().st_size)
             return output_path
     except Exception as e:

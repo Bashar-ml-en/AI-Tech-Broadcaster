@@ -16,7 +16,7 @@ import sqlite3
 import argparse
 import webbrowser
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 # Add project root to sys.path
 root_dir = Path(__file__).resolve().parent
@@ -102,6 +102,8 @@ def cmd_scan(target_format: str = "all", force: bool = False):
 
 def cmd_doctor():
     """Run comprehensive system health, dependency, and platform configuration diagnostics."""
+    from src import agent_reach_client, freevideo_client, platform_connect
+
     print("\n" + "=" * 65)
     print("  AI TECH BROADCASTER — DIAGNOSTIC HEALTH CHECK (DOCTOR)")
     print("=" * 65)
@@ -134,35 +136,31 @@ def cmd_doctor():
             print(f"  [FAIL] Dependency: {label} ({mod}) is missing")
             all_passed = False
 
-    # 3. Environment & Configuration Diagnostics
+    # 3. Environment & Platform Configuration Diagnostics (zero YouTube)
     pub_mode = os.getenv("PUBLISH_MODE", "simulate").lower()
     print(f"  [INFO] Active Publish Mode: {pub_mode.upper()}")
 
-    configs = [
-        ("META_PAGE_ID", "Meta Page ID", False),
-        ("META_PAGE_ACCESS_TOKEN", "Meta Page Access Token", True),
-        ("META_GRAPH_VERSION", "Meta Graph API Version", False),
-        ("THREADS_USER_ID", "Threads User ID", False),
-        ("THREADS_ACCESS_TOKEN", "Threads Access Token", True),
-        ("TIKTOK_CLIENT_KEY", "TikTok Client Key", True),
-        ("TIKTOK_ACCESS_TOKEN", "TikTok Access Token", True),
-        ("CLOUDFLARE_R2_ACCOUNT_ID", "Cloudflare R2 Account ID", True),
-        ("CLOUDFLARE_R2_ACCESS_KEY_ID", "Cloudflare R2 Access Key", True),
-        ("GEMINI_API_KEY", "Google Gemini API Key", True),
-        ("TELEGRAM_BOT_TOKEN", "Telegram Bot Token", True),
-    ]
+    platform_results = platform_connect.check_all(live_ping=False)
+    print("\n" + platform_connect.format_status_table(platform_results) + "\n")
 
-    for key, name, is_secret in configs:
-        val = os.getenv(key, "").strip()
-        has_val = bool(val and "YOUR_" not in val and f"Example" not in val)
-        if has_val:
-            print(f"  [PASS] Config: {name} ({key}) is SET")
-        else:
-            if pub_mode == "live":
-                print(f"  [FAIL] Config: {name} ({key}) is MISSING (Required in LIVE mode)")
+    if pub_mode == "live":
+        for req_plat in ("facebook", "instagram", "threads", "tiktok", "gemini"):
+            entry = platform_results.get(req_plat, {})
+            if not (entry.get("configured") and entry.get("valid")):
+                print(f"  [FAIL] Platform {req_plat} is not configured for LIVE mode")
                 all_passed = False
-            else:
-                print(f"  [WARN] Config: {name} ({key}) is EMPTY (Gracefully simulated in {pub_mode.upper()} mode)")
+
+    reach_available = agent_reach_client.is_available()
+    if reach_available:
+        print("  [PASS] Agent-Reach Tier-A CLI (web, github): AVAILABLE (no browser)")
+    else:
+        print("  [WARN] Agent-Reach Tier-A CLI: UNAVAILABLE (falling back to HTTP web_fetch)")
+
+    fv_configured = freevideo_client.is_configured()
+    if fv_configured:
+        print("  [PASS] FreeVideo Remote GPU Client: CONFIGURED")
+    else:
+        print("  [INFO] FreeVideo Remote GPU Client: OPTIONAL / OFFLINE (local CPU synthesis active)")
 
     # 4. Storage & DB Schema Check
     db_file = root_dir / "storage" / "published_history.db"
@@ -195,6 +193,7 @@ def cmd_doctor():
     else:
         print("  DIAGNOSTIC SUMMARY: SYSTEM HAS WARNINGS/FAILURES (REVIEW ABOVE)")
     print("=" * 65 + "\n")
+    return 0 if all_passed else 1
 
 
 
@@ -482,9 +481,18 @@ def cmd_repair():
         print(f"     ↳ {c_cyan}Rationale:{c_reset} {r.get('rationale')} (Confidence: {r.get('confidence')})\n")
 
 
-def cmd_tiktok_auth(code: Optional[str] = None, redirect_uri: Optional[str] = None, generate_url: bool = False):
-    """Generate TikTok OAuth URL or exchange authorization code for permanent tokens."""
-    from src.publisher_tiktok import generate_tiktok_auth_url, exchange_tiktok_code
+def cmd_tiktok_auth(
+    code: Optional[str] = None,
+    redirect_uri: Optional[str] = None,
+    generate_url: bool = False,
+    refresh: bool = False,
+):
+    """Generate TikTok OAuth URL, silently refresh via refresh_token, or exchange authorization code."""
+    from src.publisher_tiktok import (
+        ensure_tiktok_token,
+        exchange_tiktok_code,
+        generate_tiktok_auth_url,
+    )
 
     ck = os.getenv("TIKTOK_CLIENT_KEY", "").strip()
     cs = os.getenv("TIKTOK_CLIENT_SECRET", "").strip()
@@ -502,6 +510,19 @@ def cmd_tiktok_auth(code: Optional[str] = None, redirect_uri: Optional[str] = No
     if not ck or not cs:
         print("❌ Error: TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET must be configured in config/.env first.")
         return
+
+    if refresh:
+        from src import platform_connect
+
+        print("🔄 Refreshing TikTok Access Token using TIKTOK_REFRESH_TOKEN...")
+        new_tok = ensure_tiktok_token(force_refresh=True)
+        tt_res = platform_connect.check_all(live_ping=True).get("tiktok", {})
+        print(platform_connect.format_status_table({"tiktok": tt_res}))
+        if new_tok and tt_res.get("valid"):
+            print("\n✅ TikTok token silently refreshed and verified live!")
+            return
+        print("\n⚠️ Silent refresh did not return an active token (refresh_token may be revoked/expired).")
+        print("Follow the 3-step browser re-authorization below:\n")
 
     if code:
         print("🔄 Exchanging authorization code for access and refresh tokens...")
@@ -644,12 +665,182 @@ def cmd_purge_staging(hours: int = 48, dry_run: bool = False):
     print("=" * 65 + "\n")
 
 
-if __name__ == "__main__":
+def cmd_connect(check: bool = False, platform: Optional[str] = None) -> int:
+    """Check platform connection health or run interactive credential wizard."""
+    from src import platform_connect
+
+    if platform and platform.strip().lower() == "youtube":
+        print("Error: 'youtube' is unsupported under the zero-YouTube policy.", file=sys.stderr)
+        return 2
+
+    if check:
+        results = platform_connect.check_all()
+        if platform:
+            key = platform.strip().lower()
+            if key not in results:
+                print(f"Error: Unsupported platform '{platform}'.", file=sys.stderr)
+                return 2
+            print(platform_connect.format_status_table({key: results[key]}))
+        else:
+            print(platform_connect.format_status_table(results))
+        return 0
+
+    res = platform_connect.interactive_setup(platform=platform)
+    return 0 if res.get("ok") or res.get("cancelled") else 1
+
+
+def cmd_engage(once: bool = True, simulate: bool = False) -> int:
+    """Ingest follower comments and queue Telegram HITL approval cards (never auto-reply)."""
+    from src.community_engine import ingest_and_queue_comments
+    from src.telegram_reply_gate import send_pending_reply_cards
+
+    _ = once
+    init_db()
+    ingest_res = ingest_and_queue_comments(allow_simulated=simulate)
+    cards = send_pending_reply_cards()
+    cards_sent = len([c for c in cards if c.get("ok")])
+
+    print("\n" + "=" * 65)
+    print("  COMMUNITY ENGAGEMENT GATE (TELEGRAM APPROVAL ONLY)")
+    print("=" * 65)
+    print(f"  - Mode:               {os.getenv('COMMUNITY_MODE', 'telegram_approval')}")
+    print(f"  - Simulate Enabled:   {simulate}")
+    print(f"  - Posts Scanned:      {ingest_res.get('posts_scanned', 0)}")
+    print(f"  - Comments Fetched:   {ingest_res.get('comments_fetched', 0)}")
+    print(f"  - Queued (pending):   {ingest_res.get('queued', 0)}")
+    print(f"  - Duplicates Skipped: {ingest_res.get('duplicates_skipped', 0)}")
+    print(f"  - Spam Flagged:       {ingest_res.get('spam_flagged', 0)}")
+    print(f"  - VIP Flagged:        {ingest_res.get('vip_flagged', 0)}")
+    print(f"  - Cards Dispatched:   {cards_sent}/{len(cards)}")
+    print("=" * 65 + "\n")
+    return 0
+
+
+def cmd_insights(
+    collect: bool = False,
+    heatmap_platform: Optional[str] = None,
+    format_type: str = "reel",
+) -> int:
+    """Collect real platform insights and/or display Chrono Optimizer 7x24 heatmap."""
+    from src import chrono_optimizer, insights_collector
+
+    if heatmap_platform and heatmap_platform.strip().lower() == "youtube":
+        print("Error: 'youtube' is unsupported under the zero-YouTube policy.", file=sys.stderr)
+        return 2
+
+    if collect or not heatmap_platform:
+        res = insights_collector.collect_recent_insights()
+        print("\n=== INSIGHTS COLLECTION SUMMARY ===")
+        print(json.dumps(res, indent=2))
+
+    if heatmap_platform:
+        print("\n" + chrono_optimizer.format_heatmap_ascii(heatmap_platform, format_type=format_type))
+
+    return 0
+
+
+def cmd_styles(stats: bool = True) -> int:
+    """Display visual style rotation usage & real performance statistics."""
+    from src import style_rotator
+
+    _ = stats
+    summary = style_rotator.get_style_stats()
+    print("\n" + style_rotator.format_style_stats_table(summary) + "\n")
+    return 0
+
+
+def cmd_research(topic: str, limit: int = 5) -> int:
+    """Run Tier-A Agent-Reach web + GitHub research (no browser, zero YouTube)."""
+    from src import agent_reach_client
+
+    cleaned = (topic or "").strip()
+    lower = cleaned.lower()
+    if not cleaned:
+        print("Error: topic is required.", file=sys.stderr)
+        return 2
+    if "youtube.com" in lower or "youtu.be" in lower or lower == "youtube":
+        print("Error: YouTube channels and URLs are unsupported under the zero-YouTube policy.", file=sys.stderr)
+        return 2
+
+    bundle = agent_reach_client.research_topic(cleaned, limit=limit)
+    print(json.dumps(bundle, indent=2))
+    return 0
+
+
+def cmd_sources(hours: float = 72.0, limit: int = 25, as_json: bool = False, health: bool = False) -> int:
+    """Show the live Lab Radar: ranked fresh AI updates from official lab channels."""
+    from src import source_engine
+
+    result = source_engine.harvest(max_age_hours=hours)
+    if as_json:
+        print(json.dumps({
+            "signals": result.signals[:limit],
+            "sources": [r.__dict__ for r in result.reports],
+        }, indent=2, default=str))
+        return 0
+    if health:
+        print(f"{'SOURCE':32} {'STATUS':6} {'RAW':>4} {'FRESH':>5}  ERROR")
+        for r in sorted(result.reports, key=lambda x: (x.ok, x.source_id)):
+            print(f"{r.source_id:32} {'OK' if r.ok else 'FAIL':6} {r.raw:>4} {r.fresh:>5}  {r.error}")
+        print()
+    ok = sum(r.ok for r in result.reports)
+    print(f"Lab Radar: {ok}/{len(result.reports)} sources healthy, "
+          f"{len(result.signals)} fresh signals (<= {hours:g}h), {len(result.breaking)} breaking\n")
+    for s in result.signals[:limit]:
+        age = f"{s['age_hours']:.0f}h" if s.get("age_hours") is not None else "new"
+        flag = "BREAKING" if s.get("is_breaking") else ""
+        print(f"{s['score']:6.1f}  {age:>5}  {s['signal_type']:15} {s['org'][:20]:20} {flag:8} {s['headline'][:90]}")
+        print(f"{'':30}{s['url']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="AutoProdcaster Management CLI")
     subparsers = parser.add_subparsers(dest="command", help="Available management commands")
 
     subparsers.add_parser("status", help="Show system status and KPIs")
     subparsers.add_parser("doctor", help="Run comprehensive diagnostic health check")
+
+    connect_parser = subparsers.add_parser("connect", help="Check platform credentials or run interactive setup")
+    connect_parser.add_argument("--check", action="store_true", help="Print status table without prompting")
+    connect_parser.add_argument(
+        "--platform",
+        choices=["facebook", "instagram", "threads", "tiktok", "x", "telegram", "gemini", "agent_reach", "freevideo"],
+        default=None,
+        help="Target platform to check or configure",
+    )
+
+    engage_parser = subparsers.add_parser("engage", help="Ingest comments and queue Telegram approval cards")
+    engage_parser.add_argument("--once", action="store_true", help="Run a single comment ingest & card queue pass")
+    engage_parser.add_argument("--simulate", action="store_true", help="Allow simulated comment fixtures when in simulate mode")
+
+    insights_parser = subparsers.add_parser("insights", help="Collect real platform insights and display Chrono heatmaps")
+    insights_parser.add_argument("--collect", action="store_true", help="Collect recent live metrics into post_metrics")
+    insights_parser.add_argument(
+        "--heatmap",
+        choices=["facebook", "instagram", "threads", "tiktok", "x"],
+        default=None,
+        help="Render 7x24 Chrono Optimizer ASCII heatmap for platform",
+    )
+    insights_parser.add_argument(
+        "--format",
+        choices=["reel", "story", "post"],
+        default="reel",
+        help="Content format for heatmap (default: reel)",
+    )
+
+    styles_parser = subparsers.add_parser("styles", help="Show rotating visual style usage and performance stats")
+    styles_parser.add_argument("--stats", action="store_true", help="Print style usage and performance table")
+
+    research_parser = subparsers.add_parser("research", help="Research AI/tech topic via Tier-A web & GitHub channels")
+    research_parser.add_argument("topic", nargs="+", help="Topic query to research")
+    research_parser.add_argument("--limit", type=int, default=5, help="Max results per channel (default: 5)")
+
+    sources_parser = subparsers.add_parser("sources", help="Show live Lab Radar of fresh AI updates from official sources")
+    sources_parser.add_argument("--hours", type=float, default=72.0, help="Max item age in hours (default: 72)")
+    sources_parser.add_argument("--limit", type=int, default=25, help="Max signals to print (default: 25)")
+    sources_parser.add_argument("--json", action="store_true", help="Print raw JSON")
+    sources_parser.add_argument("--health", action="store_true", help="Print per-source health table")
 
     scan_parser = subparsers.add_parser("scan", help="Run immediate broadcast cycle")
     scan_parser.add_argument("--format", choices=["post", "reel", "story", "all"], default="all", help="Target broadcast format")
@@ -682,6 +873,7 @@ if __name__ == "__main__":
     tk_parser.add_argument("--code", type=str, help="Authorization code returned by TikTok redirect")
     tk_parser.add_argument("--redirect", type=str, default="https://ai-tech-broadcaster.vercel.app/api/auth/tiktok/callback", help="Redirect URI")
     tk_parser.add_argument("--generate-url", action="store_true", help="Generate authorization URL")
+    tk_parser.add_argument("--refresh", action="store_true", help="Silently refresh TikTok access token via TIKTOK_REFRESH_TOKEN")
 
     tk_test_parser = subparsers.add_parser("tiktok-test", help="Test live TikTok API connection and Reel publication")
     tk_test_parser.add_argument("--publish", action="store_true", help="Publish a live test Reel to TikTok")
@@ -693,12 +885,33 @@ if __name__ == "__main__":
     studio_parser = subparsers.add_parser("studio", help="Start Web Management Studio")
     studio_parser.add_argument("--port", type=int, default=8080, help="Port for Studio Web Server")
 
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
 
     if args.command == "status":
         cmd_status()
     elif args.command == "doctor":
-        cmd_doctor()
+        return cmd_doctor()
+    elif args.command == "connect":
+        return cmd_connect(check=getattr(args, "check", False), platform=getattr(args, "platform", None))
+    elif args.command == "engage":
+        return cmd_engage(once=getattr(args, "once", True), simulate=getattr(args, "simulate", False))
+    elif args.command == "insights":
+        return cmd_insights(
+            collect=getattr(args, "collect", False),
+            heatmap_platform=getattr(args, "heatmap", None),
+            format_type=getattr(args, "format", "reel"),
+        )
+    elif args.command == "styles":
+        return cmd_styles(stats=getattr(args, "stats", True))
+    elif args.command == "sources":
+        return cmd_sources(hours=args.hours, limit=args.limit, as_json=args.json, health=args.health)
+    elif args.command == "research":
+        return cmd_research(" ".join(args.topic), limit=getattr(args, "limit", 5))
     elif args.command in ("scan", "broadcast"):
         cmd_scan(args.format, force=getattr(args, "force", False))
     elif args.command == "watch":
@@ -714,7 +927,12 @@ if __name__ == "__main__":
     elif args.command in ("sidecar", "run-continuous"):
         run_scheduled_sidecar(getattr(args, "interval", 1))
     elif args.command == "tiktok-auth":
-        cmd_tiktok_auth(code=getattr(args, "code", None), redirect_uri=getattr(args, "redirect", None), generate_url=getattr(args, "generate_url", False))
+        cmd_tiktok_auth(
+            code=getattr(args, "code", None),
+            redirect_uri=getattr(args, "redirect", None),
+            generate_url=getattr(args, "generate_url", False),
+            refresh=getattr(args, "refresh", False),
+        )
     elif args.command == "tiktok-test":
         cmd_tiktok_test(publish=getattr(args, "publish", False))
     elif args.command == "purge-staging":
@@ -726,6 +944,11 @@ if __name__ == "__main__":
     else:
         cmd_status()
         print("Tip: Run 'python manage.py watch' to monitor live broadcasts, or 'python manage.py --help'.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 
 

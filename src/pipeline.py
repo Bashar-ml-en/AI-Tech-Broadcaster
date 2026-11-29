@@ -16,12 +16,14 @@ import re
 import sys
 import json
 import time
+import inspect
 import sqlite3
 import hashlib
 import logging
 import argparse
 import warnings
 from pathlib import Path
+from urllib.parse import urlparse
 from typing import Dict, Any, List, Optional
 import httpx
 import xml.etree.ElementTree as ET
@@ -63,6 +65,7 @@ from src.telegram_broadcaster import (
 )
 from src.persona_manager import detect_persona
 from src.repair_engine import get_active_learned_rules
+from src import agent_reach_client
 import asyncio
 
 if sys.platform == "win32":
@@ -215,11 +218,22 @@ def harvest_candidate_stories() -> List[Dict[str, Any]]:
     Returns prioritized candidate story metadata.
     """
     candidates = []
-    logger.info("Beginning harvest across Tier 1, 2, and 3 feeds...")
+    use_engine = os.getenv("ENABLE_SOURCE_ENGINE", "true").strip().lower() in ("true", "1", "yes", "on")
+    if use_engine:
+        logger.info("Beginning harvest via Lab Radar source engine (official lab channels)...")
+        try:
+            from src import source_engine
+            candidates = source_engine.harvest_candidates()
+        except Exception as engine_err:
+            logger.warning("Source engine failed (%s); falling back to legacy feeds.", engine_err)
+            candidates = []
+            use_engine = False
+    if not use_engine:
+        logger.info("Beginning harvest across Tier 1, 2, and 3 feeds...")
 
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AI-Tech-Broadcaster/2.0"}
 
-    for feed in FEED_SOURCES:
+    for feed in ([] if use_engine else FEED_SOURCES):
         try:
             with httpx.Client(timeout=15.0, follow_redirects=True) as client:
                 resp = client.get(feed["url"], headers=headers)
@@ -383,8 +397,63 @@ def harvest_candidate_stories() -> List[Dict[str, Any]]:
         except Exception as e:
             logger.debug("Failed harvesting %s: %s", feed["name"], e)
 
-    # Sort by Tier ascending (Tier 1 > Tier 2 > Tier 3)
-    candidates.sort(key=lambda x: x["tier"])
+    # Optional Tier-A GitHub AI breakthrough harvesting via Agent-Reach (zero browser, zero YouTube)
+    enable_reach = os.getenv("ENABLE_AGENT_REACH", "true").strip().lower() in ("true", "1", "yes", "on")
+    if enable_reach:
+        try:
+            if agent_reach_client.is_available():
+                seen_urls = {c.get("url") for c in candidates if c.get("url")}
+                gh_queries = (
+                    "LLM inference engine",
+                    "AI agent framework",
+                    "video generation AI model",
+                )
+                for query in gh_queries:
+                    repos = agent_reach_client.search_github_ai(query, limit=3)
+                    for item in repos:
+                        url = (item.get("url") or "").strip()
+                        title = (item.get("title") or "").strip()
+                        if not url or not title or url in seen_urls:
+                            continue
+                        host = (urlparse(url).hostname or "").lower()
+                        if "youtube.com" in host or host == "youtu.be":
+                            continue
+                        if host not in ("github.com", "www.github.com"):
+                            continue
+
+                        raw_meta = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+                        desc = (item.get("text") or raw_meta.get("description") or "").strip()
+                        stars = raw_meta.get("stargazers_count")
+                        lang = raw_meta.get("language")
+                        headline = (
+                            f"GitHub AI Breakthrough: {title} — {desc[:90]}"
+                            if desc
+                            else f"GitHub AI Breakthrough: {title}"
+                        )
+                        meta_bits = [
+                            bit
+                            for bit in (
+                                f"{stars:,} stars" if isinstance(stars, int) else None,
+                                lang if isinstance(lang, str) and lang else None,
+                            )
+                            if bit
+                        ]
+                        meta_suffix = f" ({', '.join(meta_bits)})" if meta_bits else ""
+                        summary = f"{desc or title}{meta_suffix}".strip()
+
+                        seen_urls.add(url)
+                        candidates.append({
+                            "tier": 2,
+                            "source_name": "Agent-Reach GitHub",
+                            "headline": headline,
+                            "url": url,
+                            "summary": summary[:600],
+                        })
+        except Exception as gh_err:
+            logger.debug("Optional Agent-Reach GitHub harvesting skipped: %s", gh_err)
+
+    # Engine signals carry a 0-100 score and rank first; legacy items keep tier order.
+    candidates.sort(key=lambda x: (0, -float(x["score"])) if "score" in x else (x["tier"], 0.0))
     logger.info("Harvested %d candidate stories from primary sources.", len(candidates))
     return candidates
 
@@ -800,7 +869,167 @@ Respond with ONLY a valid JSON object matching this schema:
 produce_canonical_script = generate_canonical_script
 
 
-def route_format_briefs(canonical: Dict[str, Any], candidate: Dict[str, Any], format_target: str = "all") -> Dict[str, Any]:
+def curate_and_rank_stories(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Filter already-covered stories, score with Curator, and rank descending."""
+    curated: List[Dict[str, Any]] = []
+    for cand in candidates:
+        url = cand.get("url", "")
+        headline = cand.get("headline", "")
+        if is_already_covered(url, headline):
+            continue
+
+        scoring_res = score_story_curation(headline, cand.get("summary", ""), url)
+        scores = scoring_res.get("scores", {})
+        total_score = scores.get("total", 0)
+        logger.info(
+            "Curator Score for '%s': %s/40 (Qualifies: %s)",
+            headline[:50],
+            total_score,
+            scoring_res.get("qualifies", False),
+        )
+
+        if total_score >= 25 or scoring_res.get("qualifies", False):
+            enriched = dict(cand)
+            enriched["curation_scores"] = scores
+            enriched["curation_justification"] = scoring_res.get("justification", "")
+            curated.append(enriched)
+
+    curated.sort(
+        key=lambda c: float((c.get("curation_scores") or {}).get("total", 0)),
+        reverse=True,
+    )
+    return curated
+
+
+def _is_reach_error_page(text: str) -> bool:
+    """Detect obvious 404 or error interstitial pages returned by readers."""
+    snippet = (text or "")[:1500]
+    if re.search(r"(?m)^#+\s*404(?:\s|$)", snippet):
+        return True
+    if re.search(r"\b(?:404\s+not\s+found|page\s+not\s+found|error\s+404)\b", snippet, re.IGNORECASE):
+        return True
+    return False
+
+
+def fetch_story_content(cand: Dict[str, Any]) -> str:
+    """
+    Fetch primary story content for a candidate dict:
+    - Respects `ENABLE_AGENT_REACH` (default "true").
+    - Never invokes YouTube or browser channels.
+    - If URL is `github.com`, tries `agent_reach_client.read_github_repo(url)` first.
+    - Otherwise calls `tool_web_fetch(url)`; if fetched text is < 400 chars, empty,
+      or errors/blocks, upgrades automatically via `agent_reach_client.read_url(url)`.
+    """
+    raw = (cand.get("summary") or "").strip()
+    url = (cand.get("url") or "").strip()
+    if not url:
+        return raw
+
+    host = (urlparse(url).hostname or "").lower()
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be") or host.endswith(".youtube.com"):
+        logger.warning("Blocked YouTube URL in fetch_story_content: %s", url)
+        return raw
+
+    enable_reach = os.getenv("ENABLE_AGENT_REACH", "true").strip().lower() in ("true", "1", "yes", "on")
+    try:
+        reach_timeout = float(os.getenv("AGENT_REACH_TIMEOUT_SEC", "25"))
+    except ValueError:
+        reach_timeout = 25.0
+
+    is_github = host in ("github.com", "www.github.com")
+    if is_github and enable_reach:
+        try:
+            gh_item = agent_reach_client.read_github_repo(url, timeout=reach_timeout)
+            gh_text = (gh_item.get("text") or "").strip() if isinstance(gh_item, dict) else ""
+            if gh_text and not _is_reach_error_page(gh_text) and (len(gh_text) >= 50 or len(gh_text) > len(raw)):
+                return gh_text[:12000]
+        except Exception as gh_err:
+            logger.warning("Agent-Reach GitHub read failed for %s: %s. Falling back.", url, gh_err)
+
+    fetched_text = ""
+    fetch_failed = False
+    try:
+        fetch_res = tool_web_fetch(url)
+        if isinstance(fetch_res, dict):
+            fetched_text = (fetch_res.get("content") or "").strip()
+            status_code = fetch_res.get("status", 200)
+            fetch_failed = bool(fetch_res.get("error")) or (isinstance(status_code, int) and status_code >= 400)
+        else:
+            fetch_failed = True
+    except Exception as e:
+        fetch_failed = True
+        logger.warning("Web fetch failed for %s: %s. Trying fallback.", url, e)
+
+    if enable_reach and not is_github and (fetch_failed or not fetched_text or len(fetched_text) < 400):
+        try:
+            reach_item = agent_reach_client.read_url(url, timeout=reach_timeout)
+            reach_text = (reach_item.get("text") or "").strip() if isinstance(reach_item, dict) else ""
+            if reach_text and not _is_reach_error_page(reach_text) and (len(reach_text) > len(fetched_text) or len(reach_text) >= 200):
+                return reach_text[:12000]
+        except Exception as reach_err:
+            logger.warning("Agent-Reach web read failed for %s: %s. Using fallback.", url, reach_err)
+
+    if not fetch_failed and len(fetched_text) >= 200:
+        return fetched_text[:12000]
+    if not fetch_failed and fetched_text and len(fetched_text) > len(raw):
+        return fetched_text[:12000]
+    return raw
+
+
+def _resolve_render_style(
+    directive: Dict[str, Any],
+    format_type: str,
+    platform: str = "instagram",
+    record: bool = True,
+) -> str:
+    """Return existing `directive['style']` or pick one via `style_rotator`."""
+    existing = (directive.get("style") or "").strip().lower()
+    if existing:
+        directive["style"] = existing
+        return existing
+    try:
+        from src.style_rotator import pick_style
+        chosen = pick_style(
+            platform=platform,
+            format_type=format_type,
+            db_path=Path(DATABASE_PATH),
+            record=record,
+        )
+    except Exception as exc:
+        logger.debug("Style rotator fallback to keynote: %s", exc)
+        chosen = "keynote"
+    directive["style"] = chosen
+    return chosen
+
+
+def _render_deck_with_style(
+    render_fn,
+    directive: Dict[str, Any],
+    output_prefix: str,
+    style: str,
+) -> List[str]:
+    """Invoke deck renderer passing `style` when supported (keeps 2-arg mocks compatible)."""
+    directive["style"] = style
+    try:
+        sig = inspect.signature(render_fn)
+        accepts_style = any(
+            name == "style" or param.kind == inspect.Parameter.VAR_KEYWORD
+            for name, param in sig.parameters.items()
+        )
+    except (TypeError, ValueError):
+        accepts_style = False
+
+    if accepts_style:
+        return render_fn(directive, output_prefix, style=style)
+    return render_fn(directive, output_prefix)
+
+
+def route_format_briefs(
+    canonical: Dict[str, Any],
+    candidate: Dict[str, Any],
+    format_target: str = "all",
+    style: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Agent Step 3: FORMAT ROUTER
     Produces format-tailored production briefs with distinct captions, angles, and hashtags:
@@ -815,7 +1044,8 @@ def route_format_briefs(canonical: Dict[str, Any], candidate: Dict[str, Any], fo
     proof = canonical.get("benchmark_or_proof", "")
     question = canonical.get("forward_question", "")
     url = candidate.get("url", "")
-    
+    explicit_style = (style or canonical.get("style") or candidate.get("style") or "").strip().lower() or None
+
     body_combined = f"{mechanism} {implication} {proof}"
     
     post_brief = {
@@ -884,7 +1114,12 @@ def route_format_briefs(canonical: Dict[str, Any], candidate: Dict[str, Any], fo
             "microblog": f"24H Story: {title}. Tap to vote."
         }
     }
-    
+
+    if explicit_style:
+        post_brief["style"] = explicit_style
+        reels_brief["style"] = explicit_style
+        story_brief["style"] = explicit_style
+
     return {
         "post": post_brief,
         "reel": reels_brief,
@@ -901,6 +1136,7 @@ def generate_director_directive(qualified: Dict[str, Any], target_format: Option
     canonical = generate_canonical_script(candidate, raw_content, format_target=fmt_target)
     briefs = route_format_briefs(canonical, candidate, format_target=fmt_target)
     res = briefs[fmt_target]
+    _resolve_render_style(res, fmt_target, record=False)
     res["visual_prompt"] = "9:16 vertical modern high-contrast luminous tech canvas"
     return res
 
@@ -916,31 +1152,30 @@ def stage_rendered_asset(directive: Dict[str, Any]) -> str:
     """
     fmt = directive.get("format", "post")
     timestamp = int(time.time())
+    norm_fmt = "reel" if fmt in ["video", "reel"] else ("story" if fmt == "story" else "post")
+    style = _resolve_render_style(directive, norm_fmt)
 
     if fmt in ["video", "reel"]:
         try:
             import asyncio
             from src.video_synthesizer import synthesize_broadcast_video
             filename = f"output_clip_{timestamp}.mp4"
-            logger.info("Synthesizing real 9:16 vertical motion video for Reel: %s", filename)
+            logger.info("Synthesizing real 9:16 vertical motion video for Reel: %s (Style: %s)", filename, style)
             rendered_path = asyncio.run(synthesize_broadcast_video(directive, f"output_clip_{timestamp}"))
             file_path = Path(rendered_path)
         except Exception as e:
             logger.exception("Video synthesis error, falling back to carousel: %s", e)
-            from src.carousel_generator import generate_carousel_deck
-            slides = generate_carousel_deck(directive, f"output_reel_{timestamp}")
+            slides = _render_deck_with_style(generate_carousel_deck, directive, f"output_reel_{timestamp}", style)
             file_path = Path(slides[0])
             filename = file_path.name
     elif fmt == "story":
-        from src.carousel_generator import generate_story_slides
-        logger.info("Generating 3-Slide Ephemeral Story Deck for Story: %s", directive.get("title"))
-        slides = generate_story_slides(directive, f"output_story_{timestamp}")
+        logger.info("Generating 3-Slide Ephemeral Story Deck for Story: %s (Style: %s)", directive.get("title"), style)
+        slides = _render_deck_with_style(generate_story_slides, directive, f"output_story_{timestamp}", style)
         file_path = Path(slides[0])
         filename = file_path.name
     else:
-        from src.carousel_generator import generate_carousel_deck
-        logger.info("Generating 7-Page Poster Carousel Deck for Post: %s", directive.get("title"))
-        slides = generate_carousel_deck(directive, f"output_carousel_{timestamp}")
+        logger.info("Generating 7-Page Poster Carousel Deck for Post: %s (Style: %s)", directive.get("title"), style)
+        slides = _render_deck_with_style(generate_carousel_deck, directive, f"output_carousel_{timestamp}", style)
         file_path = Path(slides[0])
         filename = file_path.name
 
@@ -1243,17 +1478,6 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
         timestamp = int(time.time())
         telegram_mirror = os.getenv("TELEGRAM_MIRROR", "false").lower() in ("true", "1", "yes")
 
-        def fetch_story_content(cand: Dict[str, Any]) -> str:
-            raw = cand.get("summary", "")
-            try:
-                fetch_res = tool_web_fetch(cand["url"])
-                fetched_text = fetch_res.get("content", "")
-                if len(fetched_text) >= 200:
-                    raw = fetched_text[:12000]
-            except Exception as e:
-                logger.warning("Web fetch failed for %s: %s. Using summary.", cand["url"], e)
-            return raw
-
         # -------------------------------------------------------------------------
         # BRANCH 1: Target format is explicitly "post"
         # -------------------------------------------------------------------------
@@ -1268,9 +1492,10 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
             post_script = generate_canonical_script(selected, content, format_target="post")
             briefs = route_format_briefs(post_script, selected, format_target="post")
             post_brief = briefs["post"]
+            post_style = _resolve_render_style(post_brief, "post")
 
-            logger.info("Generating 7-Page Poster Carousel Deck for **POST**...")
-            post_slides = generate_carousel_deck(post_brief, f"post_deck_{timestamp}")
+            logger.info("Generating 7-Page Poster Carousel Deck for **POST** (Style Theme: %s)...", post_style.upper())
+            post_slides = _render_deck_with_style(generate_carousel_deck, post_brief, f"post_deck_{timestamp}", post_style)
 
             # Media staging
             media_refs = [stage_media_asset(slide, f"renders/{Path(slide).name}") for slide in post_slides]
@@ -1330,19 +1555,9 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
             reel_script = generate_canonical_script(selected, content, format_target="reel")
             briefs = route_format_briefs(reel_script, selected, format_target="reel")
             reel_brief = briefs["reel"]
+            reel_style = _resolve_render_style(reel_brief, "reel")
 
-            # Dynamic Aesthetic Theme Assignment
-            hl_lower = (selected.get("headline") or "").lower()
-            if any(k in hl_lower for k in ("weights", "open source", "github", "release", "model", "llama", "deepseek", "qwen", "code")):
-                reel_brief["style"] = "cyberpunk"
-            elif any(k in hl_lower for k in ("benchmark", "paper", "arxiv", "evaluation", "score", "reasoning", "swe-bench")):
-                reel_brief["style"] = "minimalist"
-            elif any(k in hl_lower for k in ("antitrust", "lawsuit", "regulation", "acquisition", "billion", "revenue", "policy", "scandal")):
-                reel_brief["style"] = "news_desk"
-            else:
-                reel_brief["style"] = "keynote"
-
-            logger.info("Synthesizing 9:16 Vertical Motion Video for **REELS** (Style Theme: %s)...", reel_brief["style"].upper())
+            logger.info("Synthesizing 9:16 Vertical Motion Video for **REELS** (Style Theme: %s)...", reel_style.upper())
             reel_video_path = ""
             try:
                 reel_video_path = asyncio.run(synthesize_broadcast_video(reel_brief, f"reel_clip_{timestamp}"))
@@ -1431,9 +1646,10 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
             story_script = generate_canonical_script(selected, content, format_target="story")
             briefs = route_format_briefs(story_script, selected, format_target="story")
             story_brief = briefs["story"]
+            story_style = _resolve_render_style(story_brief, "story")
 
-            logger.info("Generating 3-Slide Ephemeral Story Deck for **STORY**...")
-            story_slides = generate_story_slides(story_brief, f"story_deck_{timestamp}")
+            logger.info("Generating 3-Slide Ephemeral Story Deck for **STORY** (Style Theme: %s)...", story_style.upper())
+            story_slides = _render_deck_with_style(generate_story_slides, story_brief, f"story_deck_{timestamp}", story_style)
 
             media_refs = [stage_media_asset(slide, f"renders/{Path(slide).name}") for slide in story_slides]
             media_url = media_refs[0].get("public_url") or f"/media/{Path(story_slides[0]).name}"
@@ -1513,7 +1729,8 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
         content_post = fetch_story_content(cand_post)
         script_post = generate_canonical_script(cand_post, content_post, format_target="post")
         brief_post = route_format_briefs(script_post, cand_post, format_target="post")["post"]
-        post_slides = generate_carousel_deck(brief_post, f"post_deck_{timestamp}")
+        post_style = _resolve_render_style(brief_post, "post")
+        post_slides = _render_deck_with_style(generate_carousel_deck, brief_post, f"post_deck_{timestamp}", post_style)
         media_refs_post = [stage_media_asset(slide, f"renders/{Path(slide).name}") for slide in post_slides]
         media_url_post = media_refs_post[0].get("public_url") or f"/media/{Path(post_slides[0]).name}"
 
@@ -1547,7 +1764,8 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
         content_story = fetch_story_content(cand_story)
         script_story = generate_canonical_script(cand_story, content_story, format_target="story")
         brief_story = route_format_briefs(script_story, cand_story, format_target="story")["story"]
-        story_slides = generate_story_slides(brief_story, f"story_deck_{timestamp}")
+        story_style = _resolve_render_style(brief_story, "story")
+        story_slides = _render_deck_with_style(generate_story_slides, brief_story, f"story_deck_{timestamp}", story_style)
         media_refs_story = [stage_media_asset(slide, f"renders/{Path(slide).name}") for slide in story_slides]
         media_url_story = media_refs_story[0].get("public_url") or f"/media/{Path(story_slides[0]).name}"
 
@@ -1581,6 +1799,7 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
         content_reel = fetch_story_content(cand_reel)
         script_reel = generate_canonical_script(cand_reel, content_reel, format_target="reel")
         brief_reel = route_format_briefs(script_reel, cand_reel, format_target="reel")["reel"]
+        _resolve_render_style(brief_reel, "reel")
         reel_video_path = ""
         try:
             reel_video_path = asyncio.run(synthesize_broadcast_video(brief_reel, f"reel_clip_{timestamp}"))

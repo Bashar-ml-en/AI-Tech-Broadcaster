@@ -26,7 +26,7 @@ from typing import Dict, Any, List, Optional, Tuple
 import re
 import urllib.parse
 import httpx
-from dotenv import load_dotenv
+from dotenv import load_dotenv, dotenv_values
 
 from src.publish_types import PlatformResult, MediaRef
 
@@ -54,12 +54,97 @@ DEFAULT_CHUNK_SIZE = 10 * 1024 * 1024
 MAX_CHUNK_SIZE = 64 * 1024 * 1024
 
 
+def _is_valid_token_str(tok: Any, min_len: int = 12) -> bool:
+    """Return True if tok looks like a real token rather than a short/mock placeholder."""
+    if not isinstance(tok, str):
+        return False
+    clean = tok.strip()
+    if len(clean) < min_len or clean == "tok_123" or clean.startswith("tok_123"):
+        return False
+    return True
+
+
+def _read_env_fallback() -> Dict[str, str]:
+    """Read key=value fallback directly from env_path if it exists."""
+    try:
+        target = Path(env_path)
+        if target.exists():
+            raw = dotenv_values(target)
+            return {k: (v or "").strip() for k, v in raw.items() if k}
+    except Exception:
+        pass
+    return {}
+
+
+def _resolve_tiktok_value(env_key: str, global_val: str) -> str:
+    """Resolve credential via os.environ -> module global -> env_path fallback."""
+    val = os.getenv(env_key, "").strip()
+    if val:
+        return val
+    if global_val and global_val.strip():
+        return global_val.strip()
+    return _read_env_fallback().get(env_key, "").strip()
+
+
+def _sync_tiktok_env_file(updates: Dict[str, str]) -> None:
+    """Sync refreshed TikTok tokens back to env_path with 0o600 permissions and update process globals."""
+    global TIKTOK_ACCESS_TOKEN, TIKTOK_REFRESH_TOKEN, TIKTOK_OPEN_ID
+    clean_updates = {k: str(v).strip() for k, v in updates.items() if v is not None and str(v).strip()}
+    for k, v in clean_updates.items():
+        os.environ[k] = v
+    if "TIKTOK_ACCESS_TOKEN" in clean_updates:
+        TIKTOK_ACCESS_TOKEN = clean_updates["TIKTOK_ACCESS_TOKEN"]
+    if "TIKTOK_REFRESH_TOKEN" in clean_updates:
+        TIKTOK_REFRESH_TOKEN = clean_updates["TIKTOK_REFRESH_TOKEN"]
+    if "TIKTOK_OPEN_ID" in clean_updates:
+        TIKTOK_OPEN_ID = clean_updates["TIKTOK_OPEN_ID"]
+
+    try:
+        target = Path(env_path)
+        if not target.exists() or not clean_updates:
+            return
+        lines = target.read_text(encoding="utf-8").splitlines(keepends=True)
+        seen = set()
+        new_lines = []
+        for line in lines:
+            replaced = False
+            stripped = line.lstrip()
+            for key, val in clean_updates.items():
+                if stripped.startswith(f"{key}=") and "=" in line:
+                    eol = "\n" if line.endswith("\n") else ""
+                    new_lines.append(f"{key}={val}{eol}")
+                    seen.add(key)
+                    replaced = True
+                    break
+            if not replaced:
+                new_lines.append(line)
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] = new_lines[-1] + "\n"
+        for key, val in clean_updates.items():
+            if key not in seen:
+                new_lines.append(f"{key}={val}\n")
+        tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp_path.write_text("".join(new_lines), encoding="utf-8")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        os.chmod(target, 0o600)
+    except Exception as env_err:
+        logger.warning("[TikTok] Could not sync tokens to %s: %s", env_path, env_err)
+
+
 def load_persisted_token() -> Dict[str, Any]:
-    """Load token from storage/tiktok_token.json if available."""
+    """Load token from storage/tiktok_token.json if available, stripping mock/corrupted artifacts."""
     if TOKEN_STORAGE_PATH.exists():
         try:
             with open(TOKEN_STORAGE_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+            if isinstance(data, dict):
+                tok = data.get("access_token")
+                if tok is not None and not _is_valid_token_str(tok):
+                    logger.warning("[TikTok] Ignoring corrupted/mock access_token artifact in %s", TOKEN_STORAGE_PATH)
+                    data.pop("access_token", None)
+                    data.pop("expires_at", None)
+                return data
         except Exception as e:
             logger.warning("[TikTok] Failed to read token file: %s", e)
     return {}
@@ -79,40 +164,41 @@ def save_persisted_token(token_data: Dict[str, Any]) -> None:
 
 def is_tiktok_configured() -> bool:
     """Check if TikTok client key and active tokens are configured."""
-    ck = os.getenv("TIKTOK_CLIENT_KEY", "").strip() or TIKTOK_CLIENT_KEY
+    ck = _resolve_tiktok_value("TIKTOK_CLIENT_KEY", TIKTOK_CLIENT_KEY)
     if not ck or "YOUR_" in ck or len(ck) < 5:
         return False
 
     tok_data = load_persisted_token()
-    access_tok = tok_data.get("access_token") or os.getenv("TIKTOK_ACCESS_TOKEN", "").strip() or TIKTOK_ACCESS_TOKEN
-    refresh_tok = tok_data.get("refresh_token") or os.getenv("TIKTOK_REFRESH_TOKEN", "").strip() or TIKTOK_REFRESH_TOKEN
+    access_tok = tok_data.get("access_token") or _resolve_tiktok_value("TIKTOK_ACCESS_TOKEN", TIKTOK_ACCESS_TOKEN)
+    refresh_tok = tok_data.get("refresh_token") or _resolve_tiktok_value("TIKTOK_REFRESH_TOKEN", TIKTOK_REFRESH_TOKEN)
 
     return bool(access_tok or refresh_tok)
 
 
-def ensure_tiktok_token(client: Optional[httpx.Client] = None) -> Optional[str]:
+def ensure_tiktok_token(client: Optional[httpx.Client] = None, force_refresh: bool = False) -> Optional[str]:
     """
     Ensure a valid TikTok access token is available. If the token is within 1 hour
-    of expiry, refreshes it using the refresh_token grant and persists the new token.
+    of expiry (or force_refresh=True), refreshes it using the refresh_token grant,
+    persists to storage/tiktok_token.json, and syncs to config/.env.
     """
     if not is_tiktok_configured():
         return None
 
     tok_data = load_persisted_token()
     now = time.time()
-    access_token = tok_data.get("access_token") or os.getenv("TIKTOK_ACCESS_TOKEN", "").strip() or TIKTOK_ACCESS_TOKEN
-    expires_at = tok_data.get("expires_at", 0)
-    refresh_token = tok_data.get("refresh_token") or os.getenv("TIKTOK_REFRESH_TOKEN", "").strip() or TIKTOK_REFRESH_TOKEN
+    access_token = tok_data.get("access_token") or _resolve_tiktok_value("TIKTOK_ACCESS_TOKEN", TIKTOK_ACCESS_TOKEN)
+    expires_at = tok_data.get("expires_at", 0) or 0
+    refresh_token = tok_data.get("refresh_token") or _resolve_tiktok_value("TIKTOK_REFRESH_TOKEN", TIKTOK_REFRESH_TOKEN)
 
-    # If active access token is valid for more than 1 hour, return it
-    if access_token and (expires_at - now > 3600):
+    # If active access token is valid for more than 1 hour and not forced, return it
+    if not force_refresh and _is_valid_token_str(access_token) and (expires_at - now > 3600):
         return access_token
 
     # Need refresh
-    ck = os.getenv("TIKTOK_CLIENT_KEY", "").strip() or TIKTOK_CLIENT_KEY
-    cs = os.getenv("TIKTOK_CLIENT_SECRET", "").strip() or TIKTOK_CLIENT_SECRET
+    ck = _resolve_tiktok_value("TIKTOK_CLIENT_KEY", TIKTOK_CLIENT_KEY)
+    cs = _resolve_tiktok_value("TIKTOK_CLIENT_SECRET", TIKTOK_CLIENT_SECRET)
     if not refresh_token or not ck or not cs:
-        if access_token:
+        if _is_valid_token_str(access_token):
             return access_token
         return None
 
@@ -131,27 +217,34 @@ def ensure_tiktok_token(client: Optional[httpx.Client] = None) -> Optional[str]:
         if resp.status_code == 200:
             res_json = resp.json()
             d = res_json.get("data") if ("data" in res_json and isinstance(res_json["data"], dict) and "access_token" in res_json["data"]) else res_json
-            if "access_token" in d:
-                new_access = d.get("access_token")
-                new_refresh = d.get("refresh_token", refresh_token)
+            if "access_token" in d and str(d.get("access_token", "")).strip():
+                new_access = str(d.get("access_token")).strip()
+                new_refresh = str(d.get("refresh_token") or refresh_token).strip()
+                new_open_id = str(d.get("open_id") or tok_data.get("open_id") or _resolve_tiktok_value("TIKTOK_OPEN_ID", TIKTOK_OPEN_ID)).strip()
                 expires_in = d.get("expires_in", 86400)
                 refresh_expires_in = d.get("refresh_expires_in", 31536000)
 
-                persisted = {
+                persisted = dict(tok_data)
+                persisted.update({
                     "access_token": new_access,
                     "refresh_token": new_refresh,
-                    "open_id": d.get("open_id") or os.getenv("TIKTOK_OPEN_ID", "").strip() or TIKTOK_OPEN_ID,
+                    "open_id": new_open_id,
                     "expires_at": int(now + expires_in),
-                    "refresh_expires_at": int(now + refresh_expires_in)
-                }
+                    "refresh_expires_at": int(now + refresh_expires_in),
+                })
                 save_persisted_token(persisted)
+                _sync_tiktok_env_file({
+                    "TIKTOK_ACCESS_TOKEN": new_access,
+                    "TIKTOK_REFRESH_TOKEN": new_refresh,
+                    "TIKTOK_OPEN_ID": new_open_id,
+                })
                 logger.info("[TikTok] Successfully refreshed token. Expires in %ds", expires_in)
                 return new_access
         logger.warning("[TikTok] Token refresh returned %d: %s", resp.status_code, resp.text)
     except Exception as e:
         logger.error("[TikTok] Failed to refresh token: %s", e)
 
-    return access_token if access_token else None
+    return None if force_refresh else (access_token if access_token else None)
 
 
 def generate_tiktok_auth_url(
@@ -178,8 +271,8 @@ def exchange_tiktok_code(
     Exchange authorization code for access_token and refresh_token,
     persisting tokens to storage/tiktok_token.json and updating config/.env.
     """
-    ck = os.getenv("TIKTOK_CLIENT_KEY", "").strip() or TIKTOK_CLIENT_KEY
-    cs = os.getenv("TIKTOK_CLIENT_SECRET", "").strip() or TIKTOK_CLIENT_SECRET
+    ck = _resolve_tiktok_value("TIKTOK_CLIENT_KEY", TIKTOK_CLIENT_KEY)
+    cs = _resolve_tiktok_value("TIKTOK_CLIENT_SECRET", TIKTOK_CLIENT_SECRET)
     if not ck or not cs:
         return {"status": "error", "message": "Missing TIKTOK_CLIENT_KEY or TIKTOK_CLIENT_SECRET"}
 
@@ -209,17 +302,11 @@ def exchange_tiktok_code(
                     "refresh_expires_at": int(now + d.get("refresh_expires_in", 31536000))
                 }
                 save_persisted_token(persisted)
-
-                try:
-                    env_file = ROOT_DIR / "config" / ".env"
-                    if env_file.exists():
-                        content = env_file.read_text(encoding="utf-8")
-                        content = re.sub(r"TIKTOK_ACCESS_TOKEN=.*", f"TIKTOK_ACCESS_TOKEN={d.get('access_token', '')}", content)
-                        content = re.sub(r"TIKTOK_REFRESH_TOKEN=.*", f"TIKTOK_REFRESH_TOKEN={d.get('refresh_token', '')}", content)
-                        content = re.sub(r"TIKTOK_OPEN_ID=.*", f"TIKTOK_OPEN_ID={d.get('open_id', '')}", content)
-                        env_file.write_text(content, encoding="utf-8")
-                except Exception as env_err:
-                    logger.warning("[TikTok] Could not update config/.env: %s", env_err)
+                _sync_tiktok_env_file({
+                    "TIKTOK_ACCESS_TOKEN": str(d.get("access_token") or ""),
+                    "TIKTOK_REFRESH_TOKEN": str(d.get("refresh_token") or ""),
+                    "TIKTOK_OPEN_ID": str(d.get("open_id") or ""),
+                })
 
                 return {
                     "status": "success",
@@ -520,6 +607,13 @@ def diagnose_tiktok_connection(
         }
 
     creator_res = query_creator_info(c, active_tok)
+    if not creator_res.get("success"):
+        err_blob = json.dumps(creator_res.get("error", {})).lower()
+        if "401" in err_blob or "access_token_invalid" in err_blob:
+            refreshed_tok = ensure_tiktok_token(c, force_refresh=True)
+            if refreshed_tok and refreshed_tok != active_tok:
+                active_tok = refreshed_tok
+                creator_res = query_creator_info(c, active_tok)
     tok_data = load_persisted_token()
     now = time.time()
     expires_at = tok_data.get("expires_at", 0)
@@ -753,6 +847,13 @@ def publish_to_tiktok(
     try:
         # Step 1: Query Creator Info
         creator_res = query_creator_info(c, token)
+        if not creator_res.get("success"):
+            err_blob = json.dumps(creator_res.get("error", {})).lower()
+            if "401" in err_blob or "access_token_invalid" in err_blob:
+                refreshed_tok = ensure_tiktok_token(c, force_refresh=True)
+                if refreshed_tok and refreshed_tok != token:
+                    token = refreshed_tok
+                    creator_res = query_creator_info(c, token)
         privacy_level = "SELF_ONLY"
         is_unaudited = True
         note = None

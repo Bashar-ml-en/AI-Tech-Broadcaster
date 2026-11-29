@@ -61,6 +61,13 @@ ALLOWED_FEED_DOMAINS = {
     "swebench.com"
 }
 
+# Every official source registered in the Lab Radar engine is allowlisted too.
+try:
+    from src.source_engine import official_domains as _official_domains
+    ALLOWED_FEED_DOMAINS |= _official_domains()
+except Exception:  # engine optional; keep the static allowlist
+    pass
+
 # Banned phrase patterns
 BANNED_PHRASES = [
     r"\bbuy\s+now\b",
