@@ -79,7 +79,7 @@ def _insert_slot_metrics(
 
 def test_all_platform_format_heatmaps_have_valid_7x24_shape(tmp_path: Path):
     empty_db = tmp_path / "empty.db"
-    assert set(SUPPORTED_PLATFORMS) == {"facebook", "instagram", "threads", "tiktok", "x"}
+    assert set(SUPPORTED_PLATFORMS) == {"facebook", "instagram", "threads", "tiktok", "x", "youtube"}
     assert set(SUPPORTED_FORMATS) == {"reel", "story", "post"}
 
     for platform in SUPPORTED_PLATFORMS:
@@ -93,9 +93,9 @@ def test_all_platform_format_heatmaps_have_valid_7x24_shape(tmp_path: Path):
             assert min(flat) < 0.40, f"{platform}/{fmt} missing off-peak trough"
 
 
-def test_unsupported_platforms_including_youtube_are_rejected(tmp_path: Path):
+def test_unsupported_platforms_are_rejected(tmp_path: Path):
     db_path = tmp_path / "empty.db"
-    for bad in ("youtube", "snapchat", ""):
+    for bad in ("snapchat", "myspace", ""):
         with pytest.raises(ValueError):
             heatmap(bad, "reel", db_path=db_path)
         with pytest.raises(ValueError):
@@ -108,8 +108,8 @@ def test_unsupported_platforms_including_youtube_are_rejected(tmp_path: Path):
     with pytest.raises(ValueError):
         heatmap("instagram", "livestream", db_path=db_path)
 
-    source = (REPO_ROOT / "src" / "chrono_optimizer.py").read_text(encoding="utf-8").lower()
-    assert "youtube" not in source
+    # YouTube Shorts is a supported destination with its own priors.
+    assert len(heatmap("youtube", "reel", db_path=db_path)) == 7
 
 
 def test_epv_formula_matches_specification():

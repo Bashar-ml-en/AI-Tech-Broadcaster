@@ -551,6 +551,73 @@ def cmd_tiktok_auth(
     print(f"   python manage.py tiktok-auth --code <YOUR_CODE> --redirect \"{target_redirect}\"\n")
 
 
+def cmd_youtube_auth(port: int = 8765, check: bool = False) -> int:
+    """One-time YouTube OAuth: opens Google consent, captures the code on 127.0.0.1, saves the refresh token."""
+    import secrets
+    import webbrowser
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    from src import platform_connect, publisher_youtube as yt
+
+    if check:
+        ok, detail = yt.check_channel()
+        print(("✅ YouTube connected: " if ok else "❌ YouTube not ready: ") + detail)
+        return 0 if ok else 1
+    if not (os.getenv("YOUTUBE_CLIENT_ID", "").strip() and os.getenv("YOUTUBE_CLIENT_SECRET", "").strip()):
+        print("❌ Set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET in config/.env first.")
+        print("   Google Cloud Console → APIs & Services → enable 'YouTube Data API v3' →")
+        print("   Credentials → Create OAuth client ID → Application type: Desktop app.")
+        return 2
+
+    redirect = f"http://127.0.0.1:{port}/oauth2callback"
+    state = secrets.token_urlsafe(24)
+    captured: dict = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            q = parse_qs(urlparse(self.path).query)
+            if q.get("state", [""])[0] != state:
+                captured["error"] = "state mismatch (possible forged callback)"
+            elif "error" in q:
+                captured["error"] = q["error"][0]
+            else:
+                captured["code"] = q.get("code", [""])[0]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"Era of AI: YouTube authorization received. You can close this tab.")
+
+        def log_message(self, *args):  # silence request logging (URL contains the code)
+            pass
+
+    server = HTTPServer(("127.0.0.1", port), Handler)
+    server.timeout = 300
+    url = yt.build_auth_url(redirect, state)
+    print("\n🔗 Sign in with the Google account that owns your YouTube channel:")
+    print(f"   {url}\n   (opening your browser; waiting up to 5 minutes...)")
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+    server.handle_request()
+    server.server_close()
+
+    if "code" not in captured:
+        print(f"❌ Authorization failed: {captured.get('error', 'timed out')}")
+        return 1
+    res = yt.exchange_code(captured["code"], redirect)
+    if not res.get("ok"):
+        print(f"❌ Token exchange failed: {res.get('error')}")
+        return 1
+    platform_connect.update_env_atomic({"YOUTUBE_REFRESH_TOKEN": res["refresh_token"]})
+    os.environ["YOUTUBE_REFRESH_TOKEN"] = res["refresh_token"]
+    ok, detail = yt.check_channel()
+    print("✅ Refresh token saved to config/.env." + (f" Channel: {detail}" if ok else f" (channel check: {detail})"))
+    print("   Add 'youtube' to ENABLED_PLATFORMS to start publishing Shorts.")
+    return 0
+
+
 def cmd_tiktok_test(publish: bool = False):
     """Diagnose TikTok connection and optionally test Reel publication."""
     from src.publisher_tiktok import diagnose_tiktok_connection, publish_to_tiktok, ensure_tiktok_token, TIKTOK_API_BASE
@@ -670,7 +737,7 @@ def cmd_connect(check: bool = False, platform: Optional[str] = None) -> int:
     from src import platform_connect
 
     if platform and platform.strip().lower() == "youtube":
-        print("Error: 'youtube' is unsupported under the zero-YouTube policy.", file=sys.stderr)
+        print("YouTube uses its own OAuth flow: run `python manage.py youtube-auth` (or `--check`).", file=sys.stderr)
         return 2
 
     if check:
@@ -723,10 +790,6 @@ def cmd_insights(
 ) -> int:
     """Collect real platform insights and/or display Chrono Optimizer 7x24 heatmap."""
     from src import chrono_optimizer, insights_collector
-
-    if heatmap_platform and heatmap_platform.strip().lower() == "youtube":
-        print("Error: 'youtube' is unsupported under the zero-YouTube policy.", file=sys.stderr)
-        return 2
 
     if collect or not heatmap_platform:
         res = insights_collector.collect_recent_insights()
@@ -818,7 +881,7 @@ def build_parser() -> argparse.ArgumentParser:
     insights_parser.add_argument("--collect", action="store_true", help="Collect recent live metrics into post_metrics")
     insights_parser.add_argument(
         "--heatmap",
-        choices=["facebook", "instagram", "threads", "tiktok", "x"],
+        choices=["facebook", "instagram", "threads", "tiktok", "x", "youtube"],
         default=None,
         help="Render 7x24 Chrono Optimizer ASCII heatmap for platform",
     )
@@ -875,6 +938,10 @@ def build_parser() -> argparse.ArgumentParser:
     tk_parser.add_argument("--redirect", type=str, default="https://ai-tech-broadcaster.vercel.app/api/auth/tiktok/callback", help="Redirect URI")
     tk_parser.add_argument("--generate-url", action="store_true", help="Generate authorization URL")
     tk_parser.add_argument("--refresh", action="store_true", help="Silently refresh TikTok access token via TIKTOK_REFRESH_TOKEN")
+
+    yt_parser = subparsers.add_parser("youtube-auth", help="Connect YouTube (one-time OAuth) or --check the connection")
+    yt_parser.add_argument("--port", type=int, default=8765, help="Local callback port (default 8765)")
+    yt_parser.add_argument("--check", action="store_true", help="Verify the saved token and print the channel")
 
     tk_test_parser = subparsers.add_parser("tiktok-test", help="Test live TikTok API connection and Reel publication")
     tk_test_parser.add_argument("--publish", action="store_true", help="Publish a live test Reel to TikTok")
@@ -934,6 +1001,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
     elif args.command in ("sidecar", "run-continuous"):
         run_scheduled_sidecar(getattr(args, "interval", 1))
+    elif args.command == "youtube-auth":
+        return cmd_youtube_auth(port=args.port, check=args.check)
     elif args.command == "tiktok-auth":
         cmd_tiktok_auth(
             code=getattr(args, "code", None),

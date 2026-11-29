@@ -595,7 +595,6 @@ def test_manage_cli_subcommands_and_zero_youtube_rejection(monkeypatch, capsys, 
     out_conn = capsys.readouterr().out
     assert "Platform" in out_conn
     assert "agent_reach" in out_conn
-    assert "youtube" not in out_conn.lower()
 
     # 2. insights --heatmap instagram
     proc_hm = _run_manage("insights", "--heatmap", "instagram")
@@ -614,7 +613,6 @@ def test_manage_cli_subcommands_and_zero_youtube_rejection(monkeypatch, capsys, 
     assert proc_doc.returncode == 0, proc_doc.stderr
     assert "DIAGNOSTIC HEALTH CHECK (DOCTOR)" in proc_doc.stdout
     assert "FreeVideo Remote GPU Client" in proc_doc.stdout
-    assert "youtube" not in proc_doc.stdout.lower()
 
     # 5. research (mocked via manage.main)
     monkeypatch.setattr(
@@ -633,12 +631,13 @@ def test_manage_cli_subcommands_and_zero_youtube_rejection(monkeypatch, capsys, 
     out_res = capsys.readouterr().out
     assert '"query": "FlashAttention"' in out_res
 
-    # 6. YouTube rejection across CLI commands
+    # 6. YouTube: a publishing destination (setup via `youtube-auth`, heatmap supported),
+    #    but YouTube URLs are still never used as research/news sources.
     proc_bad_conn = _run_manage("connect", "--platform", "youtube")
-    assert proc_bad_conn.returncode != 0
+    assert proc_bad_conn.returncode != 0  # interactive setup is `manage.py youtube-auth`
 
-    proc_bad_hm = _run_manage("insights", "--heatmap", "youtube")
-    assert proc_bad_hm.returncode != 0
+    proc_hm_yt = _run_manage("insights", "--heatmap", "youtube")
+    assert proc_hm_yt.returncode == 0, proc_hm_yt.stderr
 
     proc_bad_res = _run_manage("research", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
     assert proc_bad_res.returncode != 0
@@ -646,8 +645,8 @@ def test_manage_cli_subcommands_and_zero_youtube_rejection(monkeypatch, capsys, 
 
 def test_env_example_phase2_invariants():
     env_example = (ROOT_DIR / "config" / ".env.example").read_text(encoding="utf-8")
-    assert "youtube" not in env_example.lower()
-    assert "ENABLED_PLATFORMS=facebook,instagram,threads,tiktok,x" in env_example
+    assert "ENABLED_PLATFORMS=facebook,instagram,threads,tiktok,x,youtube" in env_example
+    assert "YOUTUBE_REFRESH_TOKEN=" in env_example
     assert "COMMUNITY_MODE=telegram_approval" in env_example
     assert "ENABLE_CHRONO_SCHEDULER=true" in env_example
     assert "X_API_KEY=" in env_example

@@ -44,3 +44,4 @@ Desktop.ini
 storage/scheduler_state.json
 storage/tiktok_cooldown.json
 storage/staging/
+storage/youtube_cooldown.json

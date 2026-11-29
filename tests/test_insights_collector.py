@@ -593,8 +593,9 @@ def test_collect_recent_insights_updates_posts_and_skips_simulated_and_old(
     assert summary["posts_scanned"] == 1
     assert summary["metrics_written"] == 5
     assert summary["posts_updated"] == 1
-    for p in SUPPORTED_PLATFORMS:
+    for p in ("facebook", "instagram", "threads", "tiktok", "x"):
         assert summary["by_platform"][p] == 1
+    assert summary["by_platform"]["youtube"] == 0  # fixture has no YouTube upload
 
     latest = get_latest_metrics_for_post(1, db_path=db_path)
     assert len(latest) == 5
@@ -753,12 +754,11 @@ def test_analytics_engine_diagnose_post_reach_real_vs_heuristic(tmp_path: Path):
     assert any("REAL_EARLY_DROPOFF" in b for b in history[0]["diagnosed_bottlenecks"])
 
 
-def test_zero_youtube_references_and_rejection(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("PUBLISH_MODE", "live")
-    assert "youtube" not in SUPPORTED_PLATFORMS
-    assert set(SUPPORTED_PLATFORMS) == {"facebook", "instagram", "threads", "tiktok", "x"}
+def test_youtube_insights_supported_but_never_fabricated(monkeypatch: pytest.MonkeyPatch):
+    """YouTube Shorts is a publishing destination; metrics come only from real uploads."""
+    assert "youtube" in SUPPORTED_PLATFORMS
+    monkeypatch.setenv("PUBLISH_MODE", "simulate")
     assert fetch_platform_insights("youtube", "yt_12345") is None
-
-    for rel in ("src/insights_collector.py", "src/analytics_engine.py"):
-        content = (REPO_ROOT / rel).read_text(encoding="utf-8").lower()
-        assert "youtube" not in content, f"Found disallowed reference in {rel}"
+    monkeypatch.setenv("PUBLISH_MODE", "live")
+    monkeypatch.delenv("YOUTUBE_REFRESH_TOKEN", raising=False)
+    assert fetch_platform_insights("youtube", "abc123") is None  # not configured -> no data

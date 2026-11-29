@@ -48,6 +48,7 @@ SUPPORTED_PLATFORMS: Tuple[str, ...] = (
     "threads",
     "tiktok",
     "x",
+    "youtube",
     "telegram",
     "gemini",
     "agent_reach",
@@ -891,6 +892,36 @@ def _check_telegram(
         )
 
 
+def _check_youtube(env_map: Dict[str, str], live_ping: bool, client: httpx.Client) -> Dict[str, Any]:
+    """YouTube Shorts: refresh-token OAuth; optional live ping resolves the channel title."""
+    keys = ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN")
+    if not all(_is_non_placeholder(env_map.get(k, "").strip(), min_len=8) for k in keys):
+        return _make_result(configured=False, valid=False, scopes=[], note=(
+            "YouTube not configured: set YOUTUBE_CLIENT_ID/SECRET, then run `python manage.py youtube-auth`."),
+            mode="simulated", status="offline")
+    if not live_ping:
+        return _make_result(configured=True, valid=True, scopes=["youtube.upload"],
+                            note="YouTube credentials present (not pinged).", mode="live", status="configured")
+    try:
+        tok = client.post("https://oauth2.googleapis.com/token", data={
+            "client_id": env_map["YOUTUBE_CLIENT_ID"], "client_secret": env_map["YOUTUBE_CLIENT_SECRET"],
+            "refresh_token": env_map["YOUTUBE_REFRESH_TOKEN"], "grant_type": "refresh_token"})
+        if tok.status_code != 200:
+            return _make_result(configured=True, valid=False, scopes=[], mode="live", status="auth_error",
+                                note=f"YouTube token refresh failed (HTTP {tok.status_code}); re-run youtube-auth.")
+        access = tok.json().get("access_token", "")
+        ch = client.get("https://www.googleapis.com/youtube/v3/channels",
+                        params={"part": "snippet", "mine": "true"}, headers={"Authorization": f"Bearer {access}"})
+        items = ch.json().get("items", []) if ch.status_code == 200 else []
+        title = items[0]["snippet"]["title"] if items else None
+        return _make_result(configured=True, valid=bool(title), scopes=tok.json().get("scope", "").split(),
+                            account_name=title, mode="live", status="online" if title else "no_channel",
+                            note="YouTube Shorts ready." if title else "Token works but no YouTube channel found.")
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        return _make_result(configured=True, valid=False, scopes=[], mode="live", status="error",
+                            note=f"YouTube check error: {str(exc)[:100]}")
+
+
 def _check_gemini(env_map: Dict[str, str]) -> Dict[str, Any]:
     """Check GEMINI_API_KEY configuration."""
     api_key = env_map.get("GEMINI_API_KEY", "").strip()
@@ -1055,6 +1086,7 @@ def check_all(
         threads_res = _check_threads(env_map, live_ping, http_client)
         tiktok_res = _check_tiktok(env_map, env_path, live_ping, http_client)
         x_res = _check_x(env_map, live_ping, http_client)
+        youtube_res = _check_youtube(env_map, live_ping, http_client)
         telegram_res = _check_telegram(env_map, live_ping, http_client)
         gemini_res = _check_gemini(env_map)
         agent_reach_res = _check_agent_reach()
@@ -1069,6 +1101,7 @@ def check_all(
         "threads": threads_res,
         "tiktok": tiktok_res,
         "x": x_res,
+        "youtube": youtube_res,
         "telegram": telegram_res,
         "gemini": gemini_res,
         "agent_reach": agent_reach_res,

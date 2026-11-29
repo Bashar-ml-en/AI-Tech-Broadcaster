@@ -41,6 +41,7 @@ SUPPORTED_PLATFORMS: Tuple[str, ...] = (
     "threads",
     "tiktok",
     "x",
+    "youtube",
 )
 
 DEFAULT_TIMEOUT_SEC: float = 15.0
@@ -805,6 +806,11 @@ def fetch_platform_insights(
         return fetch_x_insights(
             remote_id, client=client, timeout=timeout, publish_mode=publish_mode
         )
+    if plat == "youtube":
+        if _effective_publish_mode(publish_mode) == "simulate" or _is_simulated_remote_id(remote_id):
+            return None
+        from src.publisher_youtube import fetch_youtube_statistics
+        return fetch_youtube_statistics(remote_id, client=client)
     return None
 
 

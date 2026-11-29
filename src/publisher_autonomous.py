@@ -173,6 +173,11 @@ def _run_platform_worker(
                 )
             return publish_to_x(post_record, media_refs=media_refs)
 
+        elif platform == "youtube":
+            from src.publisher_youtube import publish_to_youtube
+            video = next((m for m in media_refs if str(m.get("local_path", "")).lower().endswith(".mp4")), None)
+            return publish_to_youtube(post_record, media=video)
+
         else:
             return PlatformResult(
                 platform=platform,  # type: ignore

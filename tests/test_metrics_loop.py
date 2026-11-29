@@ -322,7 +322,7 @@ def test_collect_recent_insights_no_args_backward_compatible(tmp_path: Path, mon
     monkeypatch.setenv("PUBLISH_MODE", "simulate")
     summary = collect_recent_insights()
     assert summary["status"] == "skipped"
-    assert set(summary["platforms"]) == {"facebook", "instagram", "threads", "tiktok", "x"}
+    assert set(summary["platforms"]) == {"facebook", "instagram", "threads", "tiktok", "x", "youtube"}
     assert _has_post_metrics(db)
 
 

@@ -48,7 +48,7 @@ def is_live_published_result(entry: Optional[Dict[str, Any]]) -> bool:
     return status == STATUS_PUBLISHED or (status == STATUS_SKIPPED and note == "already_published")
 
 
-PlatformName = Literal["facebook", "instagram", "threads", "tiktok", "telegram", "x"]
+PlatformName = Literal["facebook", "instagram", "threads", "tiktok", "telegram", "x", "youtube"]
 
 
 class MediaRef(TypedDict, total=False):

@@ -52,23 +52,21 @@ REQUIRED_RESULT_KEYS = {
 # ---------------------------------------------------------------------------
 
 
-def test_supported_platforms_exact_and_zero_youtube():
+def test_supported_platforms_exact():
+    # YouTube is a publishing destination (Shorts). YouTube as a *news source* stays blocked in agent_reach.
     expected = (
         "facebook",
         "instagram",
         "threads",
         "tiktok",
         "x",
+        "youtube",
         "telegram",
         "gemini",
         "agent_reach",
         "freevideo",
     )
     assert SUPPORTED_PLATFORMS == expected
-    assert "youtube" not in SUPPORTED_PLATFORMS
-
-    source_text = Path(pc.__file__).read_text(encoding="utf-8").lower()
-    assert "youtube" not in source_text
 
 
 def test_interactive_setup_rejects_youtube(tmp_path: Path):
@@ -102,6 +100,9 @@ def test_check_all_all_platforms_live_online(tmp_path: Path, monkeypatch: pytest
                 "META_APP_ID=9988776655",
                 "META_APP_SECRET=super_secret_meta_app_key_999",
                 "THREADS_ACCESS_TOKEN=THQW_valid_threads_token_1234567890",
+                "YOUTUBE_CLIENT_ID=yt_client_id_live_123",
+                "YOUTUBE_CLIENT_SECRET=yt_client_secret_live_123",
+                "YOUTUBE_REFRESH_TOKEN=yt_refresh_token_live_123",
                 "TIKTOK_CLIENT_KEY=tt_client_key_live",
                 "TIKTOK_ACCESS_TOKEN=tt_access_token_live_1234567890",
                 "X_API_KEY=x_consumer_key_12345",
@@ -183,6 +184,11 @@ def test_check_all_all_platforms_live_online(tmp_path: Path, monkeypatch: pytest
                 200,
                 json={"ok": True, "result": {"id": 123456789, "username": "EraOfAiBot", "first_name": "EraOfAI"}},
             )
+        if url.startswith("https://oauth2.googleapis.com/token"):
+            return httpx.Response(200, json={"access_token": "yt_at", "expires_in": 3600,
+                                             "scope": "https://www.googleapis.com/auth/youtube.upload"})
+        if url.startswith("https://www.googleapis.com/youtube/v3/channels"):
+            return httpx.Response(200, json={"items": [{"snippet": {"title": "Era of AI"}}]})
         if url == "https://gpu.example.internal/freevideo/agent/v1":
             seen_auth_headers["freevideo"] = request.headers.get("Authorization", "")
             return httpx.Response(200, json={"status": "ok", "version": "1.0"})
