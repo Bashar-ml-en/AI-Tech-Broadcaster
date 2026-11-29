@@ -1,9 +1,10 @@
 name: Autonomous Multi-Cadence Broadcaster Scheduler
 
+# Scheduled runs are DISABLED: the single local scheduler (src/scheduler.py) owns
+# publishing. A second scheduler on Vercel (with its own ephemeral DB) caused
+# duplicate posts. Manual dispatch remains, and the server also needs
+# ALLOW_REMOTE_CRON=true for /api/cron/* to do anything.
 on:
-  schedule:
-    # Runs every 15 minutes: Story (15m), Reel (30m), Post (1h)
-    - cron: '*/15 * * * *'
   workflow_dispatch:
     inputs:
       target_format:

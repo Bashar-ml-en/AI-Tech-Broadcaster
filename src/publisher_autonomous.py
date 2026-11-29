@@ -25,7 +25,9 @@ from typing import Dict, Any, List, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 
-from src.publish_types import PlatformResult, DispatchResult, MediaRef, OverallStatus, PlatformName
+from src.publish_types import (
+    PlatformResult, DispatchResult, MediaRef, OverallStatus, PlatformName, is_draft_result,
+)
 from src.publisher_meta import publish_to_facebook, publish_to_instagram, is_meta_configured
 from src.publisher_threads import publish_to_threads, is_threads_configured
 from src.publisher_tiktok import publish_to_tiktok, is_tiktok_configured
@@ -200,14 +202,18 @@ def compute_overall_status(results: List[PlatformResult]) -> OverallStatus:
     """
     Compute aggregate broadcast outcome conforming to P6 specification:
     - all published -> published
-    - some published -> partial
+    - some published (others failed/draft) -> partial
+    - nothing published but at least one draft (e.g. TikTok inbox) -> draft
     - all simulated -> simulated
     - none published/simulated -> failed
+
+    Drafts are never counted as published.
     """
     if not results:
         return "failed"
 
-    statuses = [r.get("status") for r in results]
+    draft_count = sum(1 for r in results if is_draft_result(r))
+    statuses = [None if is_draft_result(r) else r.get("status") for r in results]
     published_count = sum(1 for s in statuses if s == "published")
     simulated_count = sum(1 for s in statuses if s == "simulated")
     failed_count = sum(1 for s in statuses if s == "failed")
@@ -215,6 +221,8 @@ def compute_overall_status(results: List[PlatformResult]) -> OverallStatus:
 
     # If any were skipped due to already being published, count them as published
     for r in results:
+        if is_draft_result(r):
+            continue
         if r.get("status") == "skipped" and r.get("note") == "already_published":
             published_count += 1
             skipped_count -= 1
@@ -228,6 +236,9 @@ def compute_overall_status(results: List[PlatformResult]) -> OverallStatus:
         if published_count == active_count:
             return "published"
         return "partial"
+
+    if draft_count > 0:
+        return "draft"
 
     if simulated_count > 0:
         if failed_count == 0:
@@ -277,6 +288,21 @@ def dispatch_autonomous_broadcast(
         if platform in prior_results:
             prior = prior_results[platform]
             prior_status = prior.get("status")
+
+            # Already delivered as a draft (e.g. TikTok inbox): never push another draft.
+            if is_draft_result(prior):
+                logger.info("[Dispatcher] Post #%s already has a %s draft. Skipping.", post_id, platform)
+                final_results.append(PlatformResult(
+                    platform=platform,  # type: ignore
+                    status="skipped",
+                    mode=prior.get("mode", "live"),
+                    remote_id=prior.get("remote_id"),
+                    permalink=None,
+                    attempts=prior.get("attempts", 1),
+                    latency_ms=0,
+                    note="already_drafted"
+                ))
+                continue
 
             # In live/auto mode: if already published, skip
             if prior_status == "published":

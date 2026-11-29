@@ -92,6 +92,12 @@ logging.basicConfig(
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 DIRECTOR_MODEL = os.getenv("DIRECTOR_MODEL", "gemini-3.8-flash")
 
+from src import llm_client
+
+
+class ScriptUnavailable(RuntimeError):
+    """Raised when no grounded LLM script can be produced; the cycle must not publish."""
+
 # Appended to every scriptwriter prompt. Credibility is the product.
 NEWSROOM_INTEGRITY_RULES = """
 
@@ -578,21 +584,14 @@ Respond ONLY with a JSON object:
   "justification": "Verified architectural breakthrough with public developer tooling implications."
 }}
 """
-    if GEMINI_API_KEY and "YOUR_GEMINI" not in GEMINI_API_KEY:
-        try:
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{DIRECTOR_MODEL}:generateContent?key={GEMINI_API_KEY}"
-            payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.1, "response_mime_type": "application/json"}
-            }
-            with httpx.Client(timeout=25.0) as client:
-                res = client.post(endpoint, json=payload)
-                if res.status_code == 200:
-                    text_content = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    parsed = json.loads(text_content)
-                    return parsed
-        except Exception as e:
-            logger.warning("Gemini Curator call exception: %s. Using heuristic curator.", e)
+    try:
+        parsed = llm_client.generate_json(prompt, temperature=0.1, timeout=25.0, purpose="curator")
+        if isinstance(parsed.get("scores"), dict):
+            return parsed
+    except llm_client.LLMUnavailable:
+        pass
+    except llm_client.LLMError as e:
+        logger.warning("Curator LLM failed: %s. Using heuristic curator.", e)
 
     # Heuristic Fallback
     text_lower = f"{headline} {summary}".lower()
@@ -758,7 +757,7 @@ Respond with ONLY a valid JSON object matching this schema:
 """
     learned_directives = get_active_learned_rules()
     if learned_directives:
-        rules_text = "\n".join(f"- {d}" for d in learned_directives[:4])
+        rules_text = "\n".join(f"- {d}" for d in learned_directives)  # already ranked & capped
         prompt += f"\n\nLEARNED AUDIENCE REACH DIRECTIVES (Avoid past drop-off mistakes):\n{rules_text}\n"
 
     # Newsroom voice: the brand reports ON the labs; it never speaks AS a real person.
@@ -767,54 +766,22 @@ Respond with ONLY a valid JSON object matching this schema:
     company_name = persona.get("lab", "the lab")
     prompt += NEWSROOM_INTEGRITY_RULES
 
-    if GEMINI_API_KEY and "YOUR_GEMINI" not in GEMINI_API_KEY:
-        try:
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{DIRECTOR_MODEL}:generateContent?key={GEMINI_API_KEY}"
-            gen_cfg = {
-                "temperature": 0.25,
-                "response_mime_type": "application/json"
-            }
-            budget = int(os.getenv("GEMINI_THINKING_BUDGET", "2048"))
-            if budget > 0:
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
-
-            payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": gen_cfg
-            }
-            with httpx.Client(timeout=45.0) as client:
-                res = client.post(endpoint, json=payload)
-                if res.status_code == 200:
-                    text_content = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    parsed = json.loads(text_content)
-                    return parsed
-        except Exception as e:
-            logger.warning("Gemini Scriptwriter call exception: %s. Trying zero-key LLM endpoint.", e)
-
-    # Tier 2: Free Zero-Key Live LLM Executive Scriptwriter (Pollinations OpenAI-compatible endpoint)
-    if "PYTEST_CURRENT_TEST" not in os.environ:
-        try:
-            with httpx.Client(timeout=20.0) as client:
-                llm_res = client.post(
-                    "https://text.pollinations.ai/openai",
-                    json={
-                        "model": "openai",
-                        "response_format": {"type": "json_object"},
-                        "messages": [
-                            {"role": "system", "content": "You are the Era of AI news desk. You report on AI labs in the third person. Output strictly valid JSON."},
-                            {"role": "user", "content": prompt},
-                        ],
-                    },
-                )
-                if llm_res.status_code == 200:
-                    content_str = llm_res.json()["choices"][0]["message"]["content"].strip()
-                    if content_str.startswith("```"):
-                        content_str = re.sub(r"^```(?:json)?\s*|\s*```$", "", content_str, flags=re.DOTALL)
-                    parsed = json.loads(content_str)
-                    if isinstance(parsed, dict) and parsed.get("title") and parsed.get("core_hook"):
-                        return parsed
-        except Exception as e:
-            logger.debug("Zero-key LLM scriptwriter fallback: %s", e)
+    script_keys = ("title", "core_hook", "technical_mechanism", "engineering_implication",
+                   "benchmark_or_proof", "forward_question")
+    try:
+        return llm_client.generate_json(
+            prompt,
+            system="You are the Era of AI news desk. You report on AI labs in the third person. Output strictly valid JSON.",
+            temperature=0.25,
+            thinking_budget=int(os.getenv("GEMINI_THINKING_BUDGET", "2048") or 0),
+            required_keys=script_keys,
+            purpose=f"scriptwriter:{fmt}",
+        )
+    except (llm_client.LLMUnavailable, llm_client.LLMError) as e:
+        if not llm_client.allow_template_fallback():
+            # Fail closed: no LLM-grounded script means nothing gets published.
+            raise ScriptUnavailable(str(e)) from e
+        logger.warning("Scriptwriter LLM unavailable (%s); ALLOW_TEMPLATE_SCRIPTS=true so using extractive template.", e)
 
     # Tier 3: Grounded newsroom script built only from the article's own sentences.
     clean_title = " ".join(headline.split()[:10]).rstrip(".,;:")
@@ -1369,9 +1336,11 @@ def _evaluate_and_dispatch_asset(
     dispatch_res = dispatch_autonomous_broadcast(post_id, post_record, media=media_refs)
 
     # 3. Direct Telegram Channel Delivery (Live Broadcast)
+    # Single Telegram path: when the dispatcher's TELEGRAM_MIRROR already posted, don't post again.
     tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     tg_chan = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
-    if tg_token and tg_chan:
+    mirror_already_sent = os.getenv("TELEGRAM_MIRROR", "false").lower() in ("true", "1", "yes")
+    if tg_token and tg_chan and not mirror_already_sent:
         try:
             caption_text = captions.get("short_form", f"{headline}\n\n#AI #EraOfAI")
             local_files = [m.get("local_path") for m in media_refs if m.get("local_path")]
@@ -1396,11 +1365,18 @@ def _evaluate_and_dispatch_asset(
                     "attempts": 1,
                     "latency_ms": 150
                 })
+                # Re-aggregate so e.g. TikTok draft + Telegram published reads "partial", not "draft".
+                try:
+                    from src.publisher_autonomous import compute_overall_status
+                    dispatch_res["overall"] = compute_overall_status(dispatch_res["results"])
+                except Exception as agg_err:
+                    logger.debug("Overall status re-aggregation skipped: %s", agg_err)
                 try:
                     with sqlite3.connect(DATABASE_PATH) as conn:
                         conn.execute(
-                            "UPDATE posts SET telegram_message_id = ?, publish_results_json = ? WHERE id = ?",
-                            (str(tg_msg_id) if tg_msg_id else None, json.dumps(dispatch_res["results"]), post_id)
+                            "UPDATE posts SET telegram_message_id = ?, publish_results_json = ?, publish_status = ? WHERE id = ?",
+                            (str(tg_msg_id) if tg_msg_id else None, json.dumps(dispatch_res["results"]),
+                             dispatch_res.get("overall"), post_id)
                         )
                         conn.commit()
                 except Exception as db_err:
@@ -1411,7 +1387,10 @@ def _evaluate_and_dispatch_asset(
     return dispatch_res
 
 
-def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def execute_broadcast_cycle(
+    target_format: Optional[str] = None,
+    candidates_override: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
     """
     Run 5-stage autonomous broadcast cycle conforming strictly to prompt architecture:
     [MCP/Harvest] -> [1. CURATOR] -> [2. SCRIPTWRITER] -> [3. FORMAT ROUTER] -> [4. QUALITY GATE] -> [5. AUTONOMOUS DISPATCH]
@@ -1433,8 +1412,12 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
         return {"status": "locked", "message": "Broadcast cycle already running (cycle locked)."}
 
     try:
+        if not llm_client.is_configured() and not llm_client.allow_template_fallback():
+            logger.error("Broadcast cycle skipped: no LLM configured (set GEMINI_API_KEY). Failing closed; nothing published.")
+            return {"status": "llm_unavailable", "message": "No LLM configured; refusing to publish template content."}
         logger.info("=== STARTING 5-STAGE AUTONOMOUS BROADCAST CYCLE (target_format=%s) ===", target_format)
-        candidates = harvest_candidate_stories()
+        # The breaking-news fast lane hands over specific, already-ranked official signals.
+        candidates = list(candidates_override) if candidates_override else harvest_candidate_stories()
 
         if not candidates:
             logger.info("No candidates harvested in this cycle. Skipping broadcast.")
@@ -1451,7 +1434,8 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
             total_score = scores.get("total", 0)
             logger.info("Curator Score for '%s': %s/40 (Qualifies: %s)", cand["headline"][:50], total_score, scoring_res.get("qualifies", False))
 
-            if total_score >= 25 or scoring_res.get("qualifies", False):
+            # Fast-lane signals are official lab launches already vetted by the source engine.
+            if candidates_override or total_score >= 25 or scoring_res.get("qualifies", False):
                 cand["curation_scores"] = scores
                 cand["curation_justification"] = scoring_res.get("justification", "")
                 curated_candidates.append(cand)
@@ -1861,6 +1845,10 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
             }
         }
 
+    except ScriptUnavailable as script_err:
+        logger.error("Broadcast cycle aborted: no grounded script (%s). Nothing published.", script_err)
+        return {"status": "llm_failed", "message": str(script_err)}
+
     finally:
         try:
             from src.storage_manager import purge_staging_directory
@@ -1877,24 +1865,18 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
 
 def run_scheduled_sidecar(interval_hours: Optional[int] = None):
     """
-    Run continuous sidecar loop conforming to Antigravity Scheduled Sidecar directives.
-    Defaults to SCHEDULE_INTERVAL_HOURS from config/.env (1 hour).
+    Legacy entry point (launchd `pipeline.py --sidecar`, `manage.py sidecar`).
+    Delegates to the single scheduler; `interval_hours` is ignored (cadences
+    come from SCHEDULE_* env vars). Exits if another scheduler already runs.
     """
-    if interval_hours is None:
-        interval_hours = int(os.getenv("SCHEDULE_INTERVAL_HOURS", "1"))
+    from src import scheduler
 
-    logger.info("AI Tech Broadcaster sidecar activated. Interval: every %s hour(s).", interval_hours)
-    interval_seconds = interval_hours * 3600
-
-    while True:
-        try:
-            execute_broadcast_cycle()
-        except Exception as e:
-            logger.exception("Broadcast cycle error: %s", e)
-
-        logger.info("Cycle complete. Sleeping for %s hour(s)...", interval_hours)
-        time.sleep(interval_seconds)
-
+    if interval_hours is not None:
+        logger.info("--interval is ignored; cadences are configured via SCHEDULE_* env vars.")
+    try:
+        scheduler.run_forever()
+    except scheduler.SchedulerAlreadyRunning as exc:
+        logger.warning("Scheduler not started: %s", exc)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AI Tech Broadcaster Pipeline Engine")

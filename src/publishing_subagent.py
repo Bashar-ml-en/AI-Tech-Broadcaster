@@ -33,7 +33,7 @@ if str(ROOT_DIR) not in sys.path:
 ENV_PATH = ROOT_DIR / "config" / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
-from src.publish_types import PlatformResult, MediaRef
+from src.publish_types import PlatformResult, MediaRef, is_draft_result
 from src.r2_storage import stage_media_asset, is_r2_configured
 from src.telegram_broadcaster import (
     send_telegram_post_carousel,
@@ -486,6 +486,32 @@ def classify_post_for_platform(row: Dict[str, Any], platform: str) -> Dict[str, 
         note = plat_entry.get("note")
         latency_ms = plat_entry.get("latency_ms", 0)
 
+        if is_draft_result(plat_entry):
+            # Inbox/creator drafts are NOT live: unreached, no permalink, awaiting manual post.
+            return {
+                "id": post_id,
+                "headline": headline,
+                "format_type": format_type,
+                "source_url": row.get("source_url", ""),
+                "media_url": media_url,
+                "created_at": created_at,
+                "published_at": published_at,
+                "reached": False,
+                "platform": p,
+                "platform_status": "draft",
+                "mode": mode,
+                "remote_id": remote_id,
+                "permalink": None,
+                "note": note,
+                "failure_code": "DRAFT_PENDING_MANUAL_POST",
+                "diagnosis": (
+                    "Delivered to the TikTok Creator Inbox as a draft; it is not public until "
+                    "the creator posts it from the TikTok app."
+                ),
+                "repair_action": "Post the draft from the TikTok app Inbox",
+                "latency_ms": latency_ms,
+            }
+
         if st == "published" and mode == "live":
             return {
                 "id": post_id,
@@ -914,12 +940,16 @@ class PublishingSubagentOrchestrator:
         existing_results.append(dict(result))
 
         # Recompute aggregate post publish_status
-        statuses = [r.get("status") for r in existing_results]
+        statuses = ["draft" if is_draft_result(r) else r.get("status") for r in existing_results]
         modes = [r.get("mode") for r in existing_results]
         if all(s == "published" for s in statuses) and any(m == "live" for m in modes):
             new_pub_status = "published"
-        elif any(s in ("published", "simulated") for s in statuses):
-            new_pub_status = "partial" if any(m == "live" and s == "published" for m, s in zip(modes, statuses)) else "simulated"
+        elif any(m == "live" and s == "published" for m, s in zip(modes, statuses)):
+            new_pub_status = "partial"
+        elif "draft" in statuses:
+            new_pub_status = "draft"
+        elif "simulated" in statuses:
+            new_pub_status = "simulated"
         else:
             new_pub_status = "failed"
 

@@ -17,7 +17,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from src.insights_collector import SUPPORTED_PLATFORMS, resolve_db_path
+from src.insights_collector import (
+    SUPPORTED_PLATFORMS,
+    apply_metrics_schema,
+    resolve_db_path,
+)
 
 logger = logging.getLogger("chrono_optimizer")
 
@@ -291,11 +295,7 @@ def _load_empirical_slot_epvs(
     slots: Dict[Tuple[int, int], List[float]] = {}
     try:
         with sqlite3.connect(resolved_db) as conn:
-            has_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='post_metrics'"
-            ).fetchone()
-            if not has_table:
-                return {}
+            apply_metrics_schema(conn)
 
             rows = conn.execute(
                 """

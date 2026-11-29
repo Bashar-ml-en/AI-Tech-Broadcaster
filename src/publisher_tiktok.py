@@ -53,6 +53,105 @@ MIN_CHUNK_SIZE = 5 * 1024 * 1024
 DEFAULT_CHUNK_SIZE = 10 * 1024 * 1024
 MAX_CHUNK_SIZE = 64 * 1024 * 1024
 
+# ---------------------------------------------------------------------------
+# Dispatch cooldown (backoff) after TikTok spam-risk / unaudited-app rejections
+# ---------------------------------------------------------------------------
+DEFAULT_COOLDOWN_PATH = ROOT_DIR / "storage" / "tiktok_cooldown.json"
+DEFAULT_COOLDOWN_HOURS = 24.0
+_BACKOFF_MARKERS = (
+    "spam_risk_too_many_pending_share",
+    "spam_risk",
+    "unaudited_client_can_only_post_to_private_accounts",
+    "unaudited_public_account_restriction",
+)
+
+
+def _cooldown_path() -> Path:
+    raw = os.getenv("TIKTOK_COOLDOWN_PATH", "").strip()
+    if raw:
+        p = Path(raw)
+        return p if p.is_absolute() else ROOT_DIR / p
+    return DEFAULT_COOLDOWN_PATH
+
+
+def _cooldown_hours() -> float:
+    try:
+        hours = float(os.getenv("TIKTOK_COOLDOWN_HOURS", str(DEFAULT_COOLDOWN_HOURS)))
+    except (TypeError, ValueError):
+        hours = DEFAULT_COOLDOWN_HOURS
+    return hours if hours > 0 else DEFAULT_COOLDOWN_HOURS
+
+
+def set_tiktok_cooldown(reason: str, error_code: Optional[str] = None, hours: Optional[float] = None,
+                        now: Optional[float] = None) -> Dict[str, Any]:
+    """Record a TikTok dispatch cooldown so no further uploads are attempted until it expires."""
+    now_ts = float(now if now is not None else time.time())
+    dur_h = float(hours) if hours is not None and hours > 0 else _cooldown_hours()
+    state = {
+        "until": now_ts + dur_h * 3600.0,
+        "set_at": now_ts,
+        "hours": dur_h,
+        "error_code": error_code,
+        "reason": (reason or "")[:500],
+    }
+    path = _cooldown_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    except OSError as e:
+        logger.warning("[TikTok] Failed to persist cooldown state: %s", e)
+    logger.warning("[TikTok] Dispatch cooldown set for %.1fh (%s).", dur_h, error_code or "backoff")
+    return state
+
+
+def get_tiktok_cooldown(now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Return the active cooldown state, or None when no cooldown is active (expired ones are cleared)."""
+    path = _cooldown_path()
+    if not path.exists():
+        return None
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        until = float(state.get("until", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    now_ts = float(now if now is not None else time.time())
+    if until <= now_ts:
+        clear_tiktok_cooldown()
+        return None
+    return state
+
+
+def clear_tiktok_cooldown() -> None:
+    try:
+        _cooldown_path().unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.debug("[TikTok] Could not remove cooldown file: %s", e)
+
+
+def _is_backoff_failure(result: Dict[str, Any]) -> bool:
+    if result.get("status") != "failed" or result.get("mode") != "live":
+        return False
+    blob = f"{result.get('error_code') or ''} {result.get('error_message') or ''}".lower()
+    return any(marker in blob for marker in _BACKOFF_MARKERS)
+
+
+def verified_tiktok_permalink(creator_username: Optional[str], public_ids: Optional[List[Any]]) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Return (permalink, video_id) only when TikTok reported a real public post id.
+    Never derives a URL from a publish_id (those point at non-existent videos).
+    """
+    if not public_ids:
+        return None, None
+    vid = str(public_ids[0]).strip()
+    if not vid:
+        return None, None
+    clean_user = (creator_username or "").strip().lstrip("@")
+    if clean_user:
+        return f"https://www.tiktok.com/@{clean_user}/video/{vid}", vid
+    return f"https://www.tiktok.com/video/{vid}", vid
+
 
 def _is_valid_token_str(tok: Any, min_len: int = 12) -> bool:
     """Return True if tok looks like a real token rather than a short/mock placeholder."""
@@ -719,6 +818,31 @@ def publish_to_tiktok(
     allow_format_conversion: bool = False
 ) -> PlatformResult:
     """
+    Publish a Reel to TikTok, honouring the dispatch cooldown.
+
+    When TikTok rejects an upload with spam_risk_too_many_pending_share or the
+    unaudited-app restriction, a cooldown (TIKTOK_COOLDOWN_HOURS, default 24h) is
+    recorded in storage/tiktok_cooldown.json and every live dispatch is skipped
+    (status="skipped", error_code="TIKTOK_COOLDOWN") until it expires. Never retries.
+    """
+    result = _publish_to_tiktok_impl(
+        post_record, media=media, client=client, allow_format_conversion=allow_format_conversion
+    )
+    if _is_backoff_failure(result):
+        set_tiktok_cooldown(
+            reason=str(result.get("error_message") or result.get("error_code") or "TikTok backoff"),
+            error_code=result.get("error_code"),
+        )
+    return result
+
+
+def _publish_to_tiktok_impl(
+    post_record: dict,
+    media: Optional[MediaRef] = None,
+    client: Optional[httpx.Client] = None,
+    allow_format_conversion: bool = False
+) -> PlatformResult:
+    """
     Publish a Reel to TikTok Content Posting API v2 using direct chunked FILE_UPLOAD.
 
     Conforms to P5 specifications:
@@ -818,6 +942,25 @@ def publish_to_tiktok(
         )
 
     # --- LIVE MODE ---
+    cooldown = get_tiktok_cooldown()
+    if cooldown:
+        until_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(cooldown.get("until", 0))))
+        logger.info("[TikTok] Dispatch skipped: cooldown active until %s (%s).", until_iso, cooldown.get("error_code"))
+        return PlatformResult(
+            platform="tiktok",
+            status="skipped",
+            mode="live",
+            error_code="TIKTOK_COOLDOWN",
+            error_message=(
+                f"TikTok dispatch paused until {until_iso} after "
+                f"{cooldown.get('error_code') or 'a rate-limit/unaudited-app rejection'}. "
+                "Clear pending drafts in the TikTok app Inbox, or delete storage/tiktok_cooldown.json to resume early."
+            ),
+            attempts=0,
+            latency_ms=0,
+            note="cooldown_active",
+        )
+
     if not local_file:
         return PlatformResult(
             platform="tiktok",
@@ -915,18 +1058,13 @@ def publish_to_tiktok(
                     attempts=1,
                     latency_ms=int((time.time() - start_time) * 1000)
                 )
-            pub_id = inbox_res["publish_id"]
-            permalink = resolve_tiktok_permalink(
-                publish_id=pub_id,
-                creator_username=creator_username,
-                public_ids=inbox_res.get("publically_available_post_id"),
-            )
+            # Inbox upload = draft awaiting the creator's manual post: NOT published, no permalink.
             return PlatformResult(
                 platform="tiktok",
-                status="published",
+                status="draft",
                 mode="live",
-                remote_id=pub_id,
-                permalink=permalink,
+                remote_id=inbox_res["publish_id"],
+                permalink=None,
                 attempts=1,
                 latency_ms=int((time.time() - start_time) * 1000),
                 note="inbox_draft_ready_for_public_post"
@@ -978,18 +1116,13 @@ def publish_to_tiktok(
             )
             inbox_res = upload_video_to_tiktok_inbox(c, local_file, token, title=title, creator_username=creator_username)
             if inbox_res.get("success"):
-                pub_id = inbox_res["publish_id"]
-                permalink = resolve_tiktok_permalink(
-                    publish_id=pub_id,
-                    creator_username=creator_username,
-                    public_ids=inbox_res.get("publically_available_post_id"),
-                )
+                # Inbox upload = draft awaiting the creator's manual post: NOT published, no permalink.
                 return PlatformResult(
                     platform="tiktok",
-                    status="published",
+                    status="draft",
                     mode="live",
-                    remote_id=pub_id,
-                    permalink=permalink,
+                    remote_id=inbox_res["publish_id"],
+                    permalink=None,
                     attempts=1,
                     latency_ms=int((time.time() - start_time) * 1000),
                     note="inbox_draft_public_account"
@@ -1057,18 +1190,13 @@ def publish_to_tiktok(
                     )
                     inbox_res = upload_video_to_tiktok_inbox(c, local_file, token, title=title, creator_username=creator_username)
                     if inbox_res.get("success"):
-                        pub_id = inbox_res["publish_id"]
-                        permalink = resolve_tiktok_permalink(
-                            publish_id=pub_id,
-                            creator_username=creator_username,
-                            public_ids=inbox_res.get("publically_available_post_id"),
-                        )
+                        # Inbox upload = draft awaiting the creator's manual post: NOT published, no permalink.
                         return PlatformResult(
                             platform="tiktok",
-                            status="published",
+                            status="draft",
                             mode="live",
-                            remote_id=pub_id,
-                            permalink=permalink,
+                            remote_id=inbox_res["publish_id"],
+                            permalink=None,
                             attempts=1,
                             latency_ms=int((time.time() - start_time) * 1000),
                             note="inbox_draft_public_account"
@@ -1152,10 +1280,10 @@ def publish_to_tiktok(
             except Exception as inbox_err:
                 logger.warning("[TikTok] Dual-delivery inbox mirror failed: %s", inbox_err)
 
-        permalink = resolve_tiktok_permalink(
-            publish_id=publish_id,
-            creator_username=creator_username,
-            public_ids=poll_res.get("publically_available_post_id"),
+        # Only expose a permalink when TikTok returned a real public post id
+        # (SELF_ONLY / processing posts have none; publish_id is not a video id).
+        permalink, video_id = verified_tiktok_permalink(
+            creator_username, poll_res.get("publically_available_post_id")
         )
 
         return PlatformResult(
@@ -1163,6 +1291,7 @@ def publish_to_tiktok(
             status="published",
             mode="live",
             remote_id=publish_id,
+            video_id=video_id,
             permalink=permalink,
             attempts=1,
             latency_ms=int((time.time() - start_time) * 1000),

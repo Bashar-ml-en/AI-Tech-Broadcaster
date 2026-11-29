@@ -193,6 +193,10 @@ def ensure_style_history_schema(db_path: Optional[Path] = None) -> Path:
                 ON style_history(platform, id DESC)
             """
         )
+        # Readers below query post_metrics; make sure it exists (no-op if it does).
+        from src.insights_collector import apply_metrics_schema
+
+        apply_metrics_schema(conn)
         conn.commit()
     return resolved
 

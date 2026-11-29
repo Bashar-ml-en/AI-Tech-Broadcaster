@@ -1,0 +1,134 @@
+"""
+Shared LLM client for the broadcaster (curation, scriptwriting, judging).
+
+One place for: the model id (DIRECTOR_MODEL), the API key (GEMINI_API_KEY),
+timeouts, retries with exponential backoff on 429/5xx/network errors, and JSON
+parsing. It FAILS CLOSED: callers get an exception, never invented text, so
+the pipeline can refuse to publish instead of falling back to templates.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import random
+import re
+import time
+from typing import Any, Callable, Dict, Optional
+
+import httpx
+
+logger = logging.getLogger("llm_client")
+
+GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+RETRY_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+class LLMUnavailable(RuntimeError):
+    """No LLM is configured (missing/placeholder API key)."""
+
+
+class LLMError(RuntimeError):
+    """The LLM was configured but the call failed after retries or returned unusable output."""
+
+
+def _api_key() -> str:
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key or "YOUR_" in key.upper():
+        return ""
+    return key
+
+
+def default_model() -> str:
+    return os.getenv("DIRECTOR_MODEL", "gemini-3.8-flash").strip()
+
+
+def is_configured() -> bool:
+    return bool(_api_key())
+
+
+def allow_template_fallback() -> bool:
+    """Template scripts are only allowed when explicitly enabled (e.g. for local demos)."""
+    return os.getenv("ALLOW_TEMPLATE_SCRIPTS", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_json(text: str) -> Dict[str, Any]:
+    text = (text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.DOTALL)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        m = re.search(r"\{.*\}", text, flags=re.DOTALL)
+        if not m:
+            raise LLMError(f"LLM returned non-JSON output: {text[:120]!r}") from exc
+        try:
+            data = json.loads(m.group(0))
+        except json.JSONDecodeError as exc2:
+            raise LLMError(f"LLM returned malformed JSON: {text[:120]!r}") from exc2
+    if not isinstance(data, dict):
+        raise LLMError("LLM JSON output is not an object")
+    return data
+
+
+def generate_json(
+    prompt: str,
+    *,
+    system: Optional[str] = None,
+    temperature: float = 0.25,
+    model: Optional[str] = None,
+    timeout: float = 45.0,
+    max_attempts: int = 3,
+    thinking_budget: Optional[int] = None,
+    required_keys: tuple = (),
+    purpose: str = "llm",
+    client_factory: Optional[Callable[[], httpx.Client]] = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Dict[str, Any]:
+    """Call the configured LLM and return a parsed JSON object, or raise."""
+    key = _api_key()
+    if not key:
+        raise LLMUnavailable("GEMINI_API_KEY is not configured")
+
+    gen_cfg: Dict[str, Any] = {"temperature": temperature, "response_mime_type": "application/json"}
+    budget = thinking_budget if thinking_budget is not None else int(os.getenv("GEMINI_THINKING_BUDGET", "0") or 0)
+    if budget > 0:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
+    payload: Dict[str, Any] = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen_cfg}
+    if system:
+        payload["systemInstruction"] = {"parts": [{"text": system}]}
+
+    url = GEMINI_ENDPOINT.format(model=model or default_model())
+    make_client = client_factory or (lambda: httpx.Client(timeout=timeout))
+    last_err: Optional[str] = None
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with make_client() as client:
+                # Key goes in a header, never in the URL (keeps it out of logs).
+                res = client.post(url, json=payload, headers={"x-goog-api-key": key})
+            if res.status_code == 200:
+                try:
+                    text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
+                except (KeyError, IndexError, ValueError) as exc:
+                    raise LLMError(f"Unexpected LLM response shape ({purpose})") from exc
+                data = _parse_json(text)
+                missing = [k for k in required_keys if not str(data.get(k, "")).strip()]
+                if missing:
+                    raise LLMError(f"LLM output missing keys {missing} ({purpose})")
+                return data
+            last_err = f"HTTP {res.status_code}"
+            if res.status_code not in RETRY_STATUS:
+                break  # 400/401/403/404: retrying won't help
+        except LLMError:
+            raise
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_err = f"{type(exc).__name__}"
+        if attempt < max_attempts:
+            delay = min(20.0, (2 ** (attempt - 1)) * 1.5) + random.uniform(0, 0.5)
+            logger.warning("[LLM] %s attempt %d/%d failed (%s); retrying in %.1fs",
+                           purpose, attempt, max_attempts, last_err, delay)
+            sleep(delay)
+
+    raise LLMError(f"LLM call failed for {purpose}: {last_err}")

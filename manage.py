@@ -863,7 +863,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("repair", help="Analyze reach drop-offs and update learning memory")
     subparsers.add_parser("review", help="Review pending stories in terminal")
-    sidecar_parser = subparsers.add_parser("sidecar", help="Run continuous hourly background sidecar loop")
+    subparsers.add_parser("run", help="Run the single scheduler (fast lane + cadences + engage + insights)")
+    sidecar_parser = subparsers.add_parser("sidecar", help="Alias of `run` (legacy)")
     sidecar_parser.add_argument("--interval", type=int, default=1, help="Interval in hours (default: 1)")
     cont_parser = subparsers.add_parser("run-continuous", help="Run continuous autonomous background loop")
     cont_parser.add_argument("--interval", type=int, default=1, help="Interval in hours (default: 1)")
@@ -924,6 +925,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         cmd_repair()
     elif args.command == "review":
         cmd_review()
+    elif args.command == "run":
+        from src import scheduler
+        try:
+            scheduler.run_forever()
+        except scheduler.SchedulerAlreadyRunning as exc:
+            print(f"Scheduler already running: {exc}", file=sys.stderr)
+            return 1
     elif args.command in ("sidecar", "run-continuous"):
         run_scheduled_sidecar(getattr(args, "interval", 1))
     elif args.command == "tiktok-auth":

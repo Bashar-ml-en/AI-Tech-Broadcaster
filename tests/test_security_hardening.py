@@ -114,7 +114,8 @@ def test_protected_endpoint_fails_closed_when_key_unset(client, monkeypatch, no_
     assert resp.status_code == 503
 
 
-def test_cron_with_bearer_key_runs_cycle(client, no_side_effects):
+def test_cron_with_bearer_key_runs_cycle(client, no_side_effects, monkeypatch):
+    monkeypatch.setenv("ALLOW_REMOTE_CRON", "true")  # remote cron is opt-in (single scheduler)
     resp = client.post("/api/cron/story", headers={"Authorization": f"Bearer {ADMIN_KEY}"})
     assert resp.status_code == 200
     assert resp.json()["target_format"] == "story"

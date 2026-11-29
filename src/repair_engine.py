@@ -511,4 +511,46 @@ def get_active_learned_rules(memory_file: Optional[Path] = None) -> List[str]:
     """
     memory = load_learning_memory(memory_file=memory_file)
     rules = memory.get("active_rules", DEFAULT_LEARNED_RULES)
-    return [f"[{r.get('category', 'general').upper()}] {r.get('directive')}" for r in rules]
+    return [f"[{r.get('category', 'general').upper()}] {r.get('directive')}" for r in rank_learned_rules(rules)]
+
+
+def rank_learned_rules(rules: List[Dict[str, Any]], now: Optional[Any] = None) -> List[Dict[str, Any]]:
+    """
+    Pick the rules that reach the scriptwriter prompt:
+    - drop duplicate directives (keep the highest-confidence copy),
+    - expire rules older than LEARNED_RULE_TTL_DAYS (default 90),
+    - rank by confidence x recency (30-day half-life),
+    - keep the top LEARNED_RULES_MAX (default 6).
+    Previously only rules[:4] were ever used, so newer learnings never applied.
+    """
+    import math
+    import os
+    from datetime import datetime, timezone
+
+    now_dt = now or datetime.now(timezone.utc)
+    ttl_days = float(os.getenv("LEARNED_RULE_TTL_DAYS", "90"))
+    max_rules = int(os.getenv("LEARNED_RULES_MAX", "6"))
+
+    def age_days(rule: Dict[str, Any]) -> float:
+        raw = str(rule.get("created_at") or "")
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            return max(0.0, (now_dt - dt).total_seconds() / 86400.0)
+        except ValueError:
+            return 0.0
+
+    best: Dict[str, Dict[str, Any]] = {}
+    for r in rules or []:
+        directive = str(r.get("directive") or "").strip()
+        if not directive or age_days(r) > ttl_days:
+            continue
+        key = directive.lower()
+        if key not in best or float(r.get("confidence", 0)) > float(best[key].get("confidence", 0)):
+            best[key] = r
+    ranked = sorted(
+        best.values(),
+        key=lambda r: float(r.get("confidence", 0.5)) * math.pow(0.5, age_days(r) / 30.0),
+        reverse=True,
+    )
+    return ranked[:max_rules]

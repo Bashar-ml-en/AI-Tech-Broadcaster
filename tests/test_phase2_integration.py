@@ -544,31 +544,7 @@ def test_webhook_sidecar_chrono_gating_engage_and_insights(monkeypatch):
     assert allowed_fast is False
     assert reason_fast == "interval_not_elapsed"
 
-    # Full run_sidecar_tick invokes community ingest + cards + insights + repair + sync_state_to_cloud
-    calls = []
-    monkeypatch.setattr(pipeline, "execute_broadcast_cycle", lambda target_format=None: calls.append(("broadcast", target_format)) or {"post_id": 1})
-    monkeypatch.setattr(community_engine, "ingest_and_queue_comments", lambda allow_simulated=False: calls.append(("ingest", allow_simulated)) or {"queued": 1})
-    monkeypatch.setattr(telegram_reply_gate, "send_pending_reply_cards", lambda: calls.append(("cards", True)) or [])
-    monkeypatch.setattr(insights_collector, "collect_recent_insights", lambda: calls.append(("insights", True)) or {"status": "ok"})
-    monkeypatch.setattr(repair_engine, "run_repair_cycle", lambda: calls.append(("repair", True)) or {"status": "success"})
-    monkeypatch.setattr(r2_storage, "sync_state_to_cloud", lambda: calls.append(("sync", True)) or {"seed_synced": True})
-
-    monkeypatch.setattr(webhook_server, "last_story_time", now_ts - 2000)
-    monkeypatch.setattr(webhook_server, "last_reel_time", now_ts - 2000)
-    monkeypatch.setattr(webhook_server, "last_post_time", now_ts - 4000)
-    monkeypatch.setattr(webhook_server, "last_engage_time", now_ts - 1000)
-    monkeypatch.setattr(webhook_server, "last_insights_time", now_ts - 22000)
-
-    webhook_server.run_sidecar_tick(now=now_ts)
-
-    assert ("broadcast", "story") in calls
-    assert ("broadcast", "reel") in calls
-    assert ("broadcast", "post") in calls
-    assert ("ingest", False) in calls
-    assert ("cards", True) in calls
-    assert ("insights", True) in calls
-    assert ("repair", True) in calls
-    assert ("sync", True) in calls
+    # The full multi-job tick now lives in src.scheduler (see tests/test_scheduler.py).
 
 
 # ------------------------------------------------------------------------------

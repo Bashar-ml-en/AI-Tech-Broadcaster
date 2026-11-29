@@ -23,6 +23,9 @@ def test_e2e_simulated_post_cycle(monkeypatch, tmp_path):
 
     # 0. Isolate lock file so active background daemon doesn't block the test
     monkeypatch.setattr("src.pipeline.CYCLE_LOCK_PATH", tmp_path / ".cycle.lock")
+    # Offline test: no LLM, so explicitly opt into the extractive template path.
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("ALLOW_TEMPLATE_SCRIPTS", "true")
 
     # 1. Monkeypatch deduplication
     monkeypatch.setattr("src.pipeline.is_already_covered", lambda url, h="": False)
@@ -80,3 +83,42 @@ def test_e2e_simulated_post_cycle(monkeypatch, tmp_path):
         # Cleanup
         conn.execute("DELETE FROM posts WHERE id = ?", (post_id,))
         conn.commit()
+
+
+def test_cycle_fails_closed_without_llm(monkeypatch, tmp_path):
+    """No LLM and no explicit template opt-in: refuse before harvesting, publish nothing."""
+    monkeypatch.setattr("src.pipeline.CYCLE_LOCK_PATH", tmp_path / ".cycle.lock")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("ALLOW_TEMPLATE_SCRIPTS", "false")
+
+    def _must_not_harvest():
+        raise AssertionError("harvest must not run when no LLM is configured")
+
+    monkeypatch.setattr("src.pipeline.harvest_candidate_stories", _must_not_harvest)
+    res = execute_broadcast_cycle(target_format="post")
+    assert res["status"] == "llm_unavailable"
+
+
+def test_cycle_aborts_when_llm_fails_mid_cycle(monkeypatch, tmp_path):
+    """LLM configured but scriptwriting fails after retries: abort, publish nothing."""
+    from src import llm_client, pipeline
+
+    monkeypatch.setattr("src.pipeline.CYCLE_LOCK_PATH", tmp_path / ".cycle.lock")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("ALLOW_TEMPLATE_SCRIPTS", "false")
+    cand = {"tier": 1, "source_name": "t", "headline": "OpenAI ships X", "url": "https://openai.com/x", "summary": "s"}
+    monkeypatch.setattr("src.pipeline.harvest_candidate_stories", lambda: [cand])
+    monkeypatch.setattr("src.pipeline.is_already_covered", lambda url, h="": False)
+    monkeypatch.setattr("src.pipeline.score_story_curation",
+                        lambda h, s, u: {"scores": {"total": 35}, "qualifies": True})
+    monkeypatch.setattr("src.pipeline.fetch_story_content", lambda c: "OpenAI ships X today.")
+
+    def _boom(*a, **k):
+        raise llm_client.LLMError("HTTP 503")
+
+    monkeypatch.setattr(llm_client, "generate_json", _boom)
+    dispatched = []
+    monkeypatch.setattr("src.pipeline._evaluate_and_dispatch_asset", lambda *a, **k: dispatched.append(1))
+    res = pipeline.execute_broadcast_cycle(target_format="post")
+    assert res["status"] == "llm_failed"
+    assert dispatched == []

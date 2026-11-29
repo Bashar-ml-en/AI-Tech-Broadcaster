@@ -378,67 +378,46 @@ def judge_resource_reality(
     body = post_record.get("body_narration", "")
     claims = f"Headline: {headline}\nHook: {hook}\nBody: {body}"
 
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if gemini_key and "YOUR_" not in gemini_key:
-        try:
-            from google import genai
-            from google.genai import types
-
-            client = genai.Client(api_key=gemini_key)
-            prompt = f"""You are the Supreme Resource Reality & Scientific Integrity Judge for AI Tech Broadcaster.
-Your mandate is to examine the authenticity and factual reality of this candidate broadcast against the primary source document.
+    from src import llm_client
+    if llm_client.is_configured():
+        prompt = f"""You are the Reality & Integrity Judge for an AI news channel.
+Check every claim in the CANDIDATE against the PRIMARY SOURCE. Be strict: any number,
+name, capability or comparison that does not appear in the source is unsupported.
 
 PRIMARY SOURCE DOCUMENT:
-{source_text[:4000]}
+{source_text[:6000]}
 
 CANDIDATE BROADCAST CLAIMS:
 {claims}
 
 SOURCE URL: {url}
 
-SCORING CRITERIA (0.0 to 10.0):
-1. Source Authority (Is it an authoritative lab, preprint, or repo?)
-2. Factual Accuracy (Are technical mechanisms accurately stated without hallucination?)
-3. Metric Grounding (Are quantitative numbers, benchmark scores, or parameter sizes genuine?)
-
-Respond strictly with a JSON object:
-{{
-  "reality_score": 9.2,
-  "grounded": true,
-  "source_tier": "Tier 1 AI Lab",
-  "notes": "Verified against source announcement; benchmark metrics accurate.",
-  "unsupported_claims": []
-}}
+Score 0.0-10.0 (10 = every claim is directly supported; below 8 = anything unsupported).
+Respond strictly with JSON:
+{{"reality_score": <number>, "grounded": <true|false>, "source_tier": "<string>",
+  "notes": "<one sentence>", "unsupported_claims": ["<claim>", ...]}}
 """
-            gen_config = types.GenerateContentConfig(
-                temperature=0.0,
-                response_mime_type="application/json"
-            )
-            # Apply thinking configuration for Gemini 3.8 Flash High if available
-            try:
-                gen_config.thinking_config = types.ThinkingConfig(thinking_budget=THINKING_BUDGET)
-            except Exception:
-                pass
+        try:
+            data = llm_client.generate_json(prompt, temperature=0.0, timeout=60.0, purpose="reality_judge",
+                                            required_keys=("reality_score",))
+            score = max(0.0, min(10.0, float(data["reality_score"])))
+            unsupported = data.get("unsupported_claims") or []
+            if unsupported:
+                score = min(score, 7.0)
+            return {
+                "score": round(score, 2),
+                "grounded": bool(data.get("grounded", False)) and not unsupported,
+                "source_tier": str(data.get("source_tier", "unknown")),
+                "notes": str(data.get("notes", "")),
+                "details": unsupported,
+            }
+        except (llm_client.LLMError, ValueError, TypeError) as e:
+            # Configured but failed: block rather than wave the post through on heuristics.
+            logger.warning("[Reality Judge] LLM judge failed (%s); failing closed.", e)
+            return {"score": 0.0, "grounded": False, "source_tier": "unknown",
+                    "notes": f"Reality judge unavailable ({e}); blocked (fail closed)."}
 
-            response = client.models.generate_content(
-                model=DIRECTOR_MODEL,
-                contents=prompt,
-                config=gen_config
-            )
-            if response.text:
-                data = json.loads(response.text)
-                score = float(data.get("reality_score", 8.5))
-                return {
-                    "score": round(score, 2),
-                    "grounded": bool(data.get("grounded", True)),
-                    "source_tier": str(data.get("source_tier", "Authorized")),
-                    "notes": str(data.get("notes", "Reality verified via Gemini 3.8 Flash High")),
-                    "details": data.get("unsupported_claims", [])
-                }
-        except Exception as e:
-            logger.warning("[Reality Judge] LLM evaluation exception, falling back to heuristic: %s", e)
-
-    # Heuristic Fallback Reality Judge
+    # Heuristic Fallback Reality Judge (only when no LLM is configured, e.g. tests/demos)
     score = 8.5
     parsed = urlparse(url)
     domain = parsed.netloc.lower()
@@ -486,67 +465,39 @@ def judge_content_super_quality(
     cta = post_record.get("call_to_action", "")
     full_text = f"{headline}\n{hook}\n{body}\n{cta}"
 
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if gemini_key and "YOUR_" not in gemini_key:
-        try:
-            from google import genai
-            from google.genai import types
+    from src import llm_client
+    if llm_client.is_configured():
+        prompt = f"""You are a demanding short-form editor for an AI news channel (format: {format_type}).
+Judge this copy as a viewer scrolling a feed would. Do not reward buzzwords.
 
-            client = genai.Client(api_key=gemini_key)
-            prompt = f"""You are the Executive Producer & Super-Quality Retention Judge for AI Tech Broadcaster.
-Evaluate this candidate broadcast against the 100M+ Mega-Creator Playbook.
-
-FORMAT TYPE: {format_type}
-BROADCAST COPY:
 Headline: {headline}
 Hook: {hook}
 Body: {body}
 Call to Action: {cta}
 
-CRITERIA (0.0 to 10.0 each):
-1. hook_strength: Does the hook stop feed scrolling in 1.5s? Is it punchy, high-contrast, free of boring throat-clearing?
-2. technical_depth: Does it provide actual engineering substance (architectural bottlenecks, VRAM, latency, MoE, KV-cache) vs shallow AI buzzwords?
-3. retention_pacing: Is the structure crisp with rapid visual progression and high readability?
-4. debate_cta: Does the closing question spark genuine technical debate in comments?
-
-Respond strictly with a JSON object:
-{{
-  "quality_score": 9.4,
-  "hook_strength": 9.5,
-  "technical_depth": 9.2,
-  "retention_pacing": 9.3,
-  "debate_cta": 9.6,
-  "notes": "Excellent scroll-stopping hook with clear architectural depth."
-}}
+Score each 0.0-10.0:
+- hook_strength: would the first line stop a scroll in 1.5s, using only true, specific information?
+- technical_depth: concrete substance a developer learns, not hype
+- retention_pacing: tight, readable, no filler or repetition
+- debate_cta: a question people genuinely want to answer
+quality_score = your overall judgement (not just the average).
+Respond strictly with JSON:
+{{"quality_score": <number>, "hook_strength": <number>, "technical_depth": <number>,
+  "retention_pacing": <number>, "debate_cta": <number>, "notes": "<one sentence>"}}
 """
-            gen_config = types.GenerateContentConfig(
-                temperature=0.2,
-                response_mime_type="application/json"
-            )
-            try:
-                gen_config.thinking_config = types.ThinkingConfig(thinking_budget=THINKING_BUDGET)
-            except Exception:
-                pass
+        try:
+            keys = ("quality_score", "hook_strength", "technical_depth", "retention_pacing", "debate_cta")
+            data = llm_client.generate_json(prompt, temperature=0.2, timeout=60.0, purpose="quality_judge",
+                                            required_keys=keys)
+            out = {k.replace("quality_score", "score"): round(max(0.0, min(10.0, float(data[k]))), 2) for k in keys}
+            out["notes"] = str(data.get("notes", ""))
+            return out
+        except (llm_client.LLMError, ValueError, TypeError) as e:
+            logger.warning("[Quality Judge] LLM judge failed (%s); failing closed.", e)
+            return {"score": 0.0, "hook_strength": 0.0, "technical_depth": 0.0, "retention_pacing": 0.0,
+                    "debate_cta": 0.0, "notes": f"Quality judge unavailable ({e}); blocked (fail closed)."}
 
-            response = client.models.generate_content(
-                model=DIRECTOR_MODEL,
-                contents=prompt,
-                config=gen_config
-            )
-            if response.text:
-                data = json.loads(response.text)
-                return {
-                    "score": round(float(data.get("quality_score", 8.8)), 2),
-                    "hook_strength": round(float(data.get("hook_strength", 8.8)), 2),
-                    "technical_depth": round(float(data.get("technical_depth", 8.8)), 2),
-                    "retention_pacing": round(float(data.get("retention_pacing", 8.8)), 2),
-                    "debate_cta": round(float(data.get("debate_cta", 8.8)), 2),
-                    "notes": str(data.get("notes", "Super-quality approved via Gemini 3.8 Flash High"))
-                }
-        except Exception as e:
-            logger.warning("[Quality Judge] LLM evaluation exception, falling back to heuristic: %s", e)
-
-    # Heuristic Fallback Quality Judge
+    # Heuristic Fallback Quality Judge (only when no LLM is configured, e.g. tests/demos)
     hook_words = len(hook.split())
     hook_score = 9.0 if 5 <= hook_words <= 22 else 7.5
 

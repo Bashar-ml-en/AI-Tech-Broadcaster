@@ -28,6 +28,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from dotenv import load_dotenv
 
+from src.publish_types import is_draft_result, is_live_published_result
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / "config" / ".env")
 
@@ -195,53 +197,76 @@ def _extract_meta_metric_map(payload: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def apply_metrics_schema(conn: sqlite3.Connection) -> None:
+    """
+    Idempotently create the `post_metrics` time-series table and indexes on an open
+    connection. One row per (post_id, platform, collected_at) snapshot, so growth
+    over time is preserved; `posts.*_count` holds the latest rolled-up totals.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS post_metrics (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            post_id INTEGER,
+            platform TEXT,
+            remote_id TEXT,
+            collected_at TEXT,
+            views INTEGER DEFAULT 0,
+            likes INTEGER DEFAULT 0,
+            comments INTEGER DEFAULT 0,
+            shares INTEGER DEFAULT 0,
+            saves INTEGER DEFAULT 0,
+            reach INTEGER DEFAULT 0,
+            avg_watch_sec REAL DEFAULT 0.0,
+            posted_hour_utc INTEGER,
+            weekday INTEGER,
+            style TEXT,
+            format_type TEXT,
+            data_source TEXT DEFAULT 'real',
+            UNIQUE(post_id, platform, collected_at)
+        );
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_post_metrics_post_platform "
+        "ON post_metrics(post_id, platform, collected_at);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_post_metrics_slot "
+        "ON post_metrics(platform, weekday, posted_hour_utc, data_source);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_post_metrics_style "
+        "ON post_metrics(style, data_source);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_post_metrics_collected_at "
+        "ON post_metrics(collected_at);"
+    )
+
+
 def ensure_metrics_schema(db_path: Optional[Path] = None) -> Path:
     """Idempotently create the post_metrics SQLite table and supporting indexes."""
     path = resolve_db_path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS post_metrics (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                post_id INTEGER,
-                platform TEXT,
-                remote_id TEXT,
-                collected_at TEXT,
-                views INTEGER DEFAULT 0,
-                likes INTEGER DEFAULT 0,
-                comments INTEGER DEFAULT 0,
-                shares INTEGER DEFAULT 0,
-                saves INTEGER DEFAULT 0,
-                reach INTEGER DEFAULT 0,
-                avg_watch_sec REAL DEFAULT 0.0,
-                posted_hour_utc INTEGER,
-                weekday INTEGER,
-                style TEXT,
-                format_type TEXT,
-                data_source TEXT DEFAULT 'real',
-                UNIQUE(post_id, platform, collected_at)
-            );
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_post_metrics_post_platform "
-            "ON post_metrics(post_id, platform, collected_at);"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_post_metrics_slot "
-            "ON post_metrics(platform, weekday, posted_hour_utc, data_source);"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_post_metrics_style "
-            "ON post_metrics(style, data_source);"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_post_metrics_collected_at "
-            "ON post_metrics(collected_at);"
-        )
+        apply_metrics_schema(conn)
         conn.commit()
     return path
+
+
+def ensure_metrics_schema_if_exists(db_path: Path) -> bool:
+    """Create post_metrics on an existing DB so readers never hit a missing table."""
+    if not db_path.exists():
+        return False
+    try:
+        with sqlite3.connect(db_path) as conn:
+            apply_metrics_schema(conn)
+            conn.commit()
+        return True
+    except sqlite3.Error as exc:
+        logger.warning("[Insights] Could not ensure post_metrics schema on %s: %s", db_path, exc)
+        return False
 
 
 def _meta_graph_base(graph_version: Optional[str] = None) -> str:
@@ -810,19 +835,27 @@ def _extract_post_style(row: Dict[str, Any]) -> str:
     return "keynote"
 
 
-def _iter_live_platform_targets(publish_results_json: Optional[str]) -> List[Tuple[str, str]]:
-    """Extract (platform, remote_id) pairs that were genuinely live-published."""
+def _classify_platform_targets(
+    publish_results_json: Optional[str],
+) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+    """
+    Split publish results into (live_targets, skipped) where live_targets are
+    (platform, remote_id) pairs that were genuinely live-published and skipped are
+    (platform, reason) pairs for supported platforms that must not be queried
+    (drafts, simulations, simulated IDs, TikTok publish_ids without a video id).
+    """
     if not publish_results_json:
-        return []
+        return [], []
     try:
         items = json.loads(publish_results_json)
     except (TypeError, ValueError):
-        return []
+        return [], []
     if not isinstance(items, list):
-        return []
+        return [], []
 
     seen: set[str] = set()
     targets: List[Tuple[str, str]] = []
+    skipped: List[Tuple[str, str]] = []
     for entry in items:
         if not isinstance(entry, dict):
             continue
@@ -830,20 +863,37 @@ def _iter_live_platform_targets(publish_results_json: Optional[str]) -> List[Tup
         if plat not in SUPPORTED_PLATFORMS or plat in seen:
             continue
         mode = str(entry.get("mode", "")).strip().lower()
-        status = str(entry.get("status", "")).strip().lower()
         note = str(entry.get("note") or "").strip().lower()
         remote_id = entry.get("remote_id")
 
+        if is_draft_result(entry):
+            skipped.append((plat, "draft"))
+            continue
         if mode == "simulated" or "simulated" in note:
+            skipped.append((plat, "simulated"))
             continue
-        if status != "published" and not (status == "skipped" and note == "already_published"):
+        if not is_live_published_result(entry):
             continue
+        if plat == "tiktok":
+            # TikTok insights need the public video id; a publish_id is not queryable.
+            video_id = entry.get("video_id")
+            if video_id:
+                remote_id = video_id
+            elif str(remote_id or "").strip().lower().startswith("v_pub"):
+                skipped.append((plat, "no_public_video_id"))
+                continue
         if _is_simulated_remote_id(remote_id):
+            skipped.append((plat, "simulated_id"))
             continue
 
         seen.add(plat)
         targets.append((plat, str(remote_id).strip()))
-    return targets
+    return targets, skipped
+
+
+def _iter_live_platform_targets(publish_results_json: Optional[str]) -> List[Tuple[str, str]]:
+    """Extract (platform, remote_id) pairs that were genuinely live-published."""
+    return _classify_platform_targets(publish_results_json)[0]
 
 
 def _update_post_aggregate_counts(conn: sqlite3.Connection, post_id: int) -> bool:
@@ -884,25 +934,40 @@ def _update_post_aggregate_counts(conn: sqlite3.Connection, post_id: int) -> boo
     return True
 
 
+def _empty_platform_stats() -> Dict[str, Dict[str, int]]:
+    return {p: {"fetched": 0, "stored": 0, "errors": 0, "skipped": 0} for p in SUPPORTED_PLATFORMS}
+
+
 def collect_recent_insights(
     days: int = 7,
     db_path: Optional[Path] = None,
     publish_mode: Optional[str] = None,
     client: Optional[httpx.Client] = None,
+    max_age_days: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
-    Scan posts published in the last `days` with live `publish_results_json`
-    remote_ids, fetch real metrics for configured platforms, store rows in
-    `post_metrics` (with data_source='real'), and update `posts` aggregate counts.
+    Scheduler entry point. Scan posts published in the last `max_age_days`
+    (alias of `days`, default 7) with live `publish_results_json` remote_ids,
+    fetch real metrics, append one timestamped snapshot row per (post, platform)
+    to `post_metrics` (data_source='real'), and roll the latest snapshot per
+    platform up into posts.views_count/likes_count/comments_count/shares_count.
 
-    Never fabricates or stores synthetic metrics when in PUBLISH_MODE=simulate
-    or when platform tokens are unavailable.
+    Returns a summary dict. Per-platform stats are available both under
+    `summary["platforms"][platform]` and directly as `summary[platform]`:
+    {"fetched": n_api_calls, "stored": n_rows, "errors": n_failed, "skipped": n_not_queried}.
+    `by_platform` (rows stored per platform) is kept for backward compatibility.
+
+    Never fabricates or stores synthetic metrics when in PUBLISH_MODE=simulate,
+    when platform tokens are unavailable, for simulated IDs, or for drafts.
     """
+    if max_age_days is not None:
+        days = max_age_days
     resolved_db = ensure_metrics_schema(db_path)
     mode = _effective_publish_mode(publish_mode)
+    platform_stats = _empty_platform_stats()
     if mode == "simulate":
         logger.info("[Insights] PUBLISH_MODE=simulate — skipping live metrics collection.")
-        return {
+        skipped_summary: Dict[str, Any] = {
             "status": "skipped",
             "reason": "PUBLISH_MODE=simulate",
             "days": days,
@@ -910,8 +975,11 @@ def collect_recent_insights(
             "metrics_written": 0,
             "posts_updated": 0,
             "by_platform": {},
+            "platforms": platform_stats,
             "errors": [],
         }
+        skipped_summary.update(platform_stats)
+        return skipped_summary
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=max(0, int(days)))
     collected_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -923,8 +991,10 @@ def collect_recent_insights(
         "metrics_written": 0,
         "posts_updated": 0,
         "by_platform": {p: 0 for p in SUPPORTED_PLATFORMS},
+        "platforms": platform_stats,
         "errors": [],
     }
+    summary.update(platform_stats)
 
     owns_client = client is None
     http = client or httpx.Client(timeout=DEFAULT_TIMEOUT_SEC)
@@ -952,7 +1022,9 @@ def collect_recent_insights(
                 if pub_dt is not None and pub_dt < cutoff:
                     continue
 
-                targets = _iter_live_platform_targets(row.get("publish_results_json"))
+                targets, skipped_targets = _classify_platform_targets(row.get("publish_results_json"))
+                for skipped_platform, _reason in skipped_targets:
+                    platform_stats[skipped_platform]["skipped"] += 1
                 if not targets:
                     continue
 
@@ -965,6 +1037,7 @@ def collect_recent_insights(
 
                 wrote_for_post = False
                 for platform, remote_id in targets:
+                    platform_stats[platform]["fetched"] += 1
                     try:
                         metrics = fetch_platform_insights(
                             platform=platform,
@@ -974,10 +1047,13 @@ def collect_recent_insights(
                             publish_mode=mode,
                         )
                     except Exception as exc:
+                        platform_stats[platform]["errors"] += 1
                         summary["errors"].append(f"{platform}:{post_id}:{exc}")
                         continue
 
                     if not metrics or metrics.get("data_source") != "real":
+                        platform_stats[platform]["errors"] += 1
+                        summary["errors"].append(f"{platform}:{post_id}:no_data")
                         continue
 
                     conn.execute(
@@ -1023,6 +1099,7 @@ def collect_recent_insights(
                     )
                     summary["metrics_written"] += 1
                     summary["by_platform"][platform] += 1
+                    platform_stats[platform]["stored"] += 1
                     wrote_for_post = True
 
                 if wrote_for_post and _update_post_aggregate_counts(conn, post_id):
@@ -1049,11 +1126,7 @@ def get_latest_metrics_for_post(
     try:
         with sqlite3.connect(resolved_db) as conn:
             conn.row_factory = sqlite3.Row
-            has_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='post_metrics'"
-            ).fetchone()
-            if not has_table:
-                return []
+            apply_metrics_schema(conn)
 
             source_clause = "AND data_source = 'real'" if real_only else ""
             rows = conn.execute(
@@ -1099,11 +1172,7 @@ def get_style_performance_summary(
     try:
         with sqlite3.connect(resolved_db) as conn:
             conn.row_factory = sqlite3.Row
-            has_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='post_metrics'"
-            ).fetchone()
-            if not has_table:
-                return {}
+            apply_metrics_schema(conn)
 
             rows = conn.execute(
                 """
