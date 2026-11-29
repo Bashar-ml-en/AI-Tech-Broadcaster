@@ -120,7 +120,10 @@ def _select_variant(ranked: List[tuple], min_score: float) -> tuple:
     fails, or fewer than two patterns are eligible. Returns (variant, score, selection).
     """
     top, top_score = ranked[0]
-    eligible = [(c, s) for c, s in ranked if s >= min_score]
+    # Only explore among near-equals: never trade a clearly better hook for a test.
+    margin = float(os.getenv("HOOK_EXPLORE_MARGIN", "1.0"))
+    floor = max(min_score, top_score - margin)
+    eligible = [(c, s) for c, s in ranked if s >= floor]
     patterns = []
     for c, _ in eligible:
         p = str(c.get("pattern") or "").strip().lower()

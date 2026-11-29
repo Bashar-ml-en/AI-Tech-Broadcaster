@@ -105,3 +105,12 @@ def test_improve_hook_noop_without_llm(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     s = {"core_hook": "x"}
     assert hook_engine.improve_hook(s, "src") is s and s["core_hook"] == "x"
+
+
+def test_exploration_only_among_near_equal_hooks(monkeypatch):
+    from src import experiments
+    monkeypatch.setattr(experiments, "choose_arm", lambda dim, arms, **k: arms[-1])  # always "explore" the last
+    ranked = [({"pattern": "stat", "text": "a"}, 9.1), ({"pattern": "question", "text": "b"}, 8.4),
+              ({"pattern": "scriptwriter", "text": "c"}, 7.0)]
+    chosen, score, _ = hook_engine._select_variant(ranked, 6.5)
+    assert score >= 8.1  # 7.0 is more than 1 point below the best, so never chosen
