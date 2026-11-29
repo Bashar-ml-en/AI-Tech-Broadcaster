@@ -338,13 +338,19 @@ def publish_to_x(
     """
     start_t = time.time()
     reload_x_credentials()
-    publish_mode = os.getenv("PUBLISH_MODE", "live").lower()
+    publish_mode = os.getenv("PUBLISH_MODE", "simulate").lower()
     post_id = post_record.get("id", int(time.time()))
     headline = post_record.get("headline") or "Frontier AI Intelligence Briefing"
     source_url = post_record.get("source_url") or "https://x.com/Eraof_Ai"
     hook = post_record.get("hook_narration") or post_record.get("body_narration") or ""
 
     primary_text, thread_texts = format_tweet_text(headline, hook, source_url)
+    try:
+        _caps = json.loads(post_record.get("captions_json") or "{}")
+        if isinstance(_caps, dict) and _caps.get("x"):
+            primary_text, thread_texts = _caps["x"], []  # caption writer already fits 280 (URLs = 23)
+    except (TypeError, ValueError):
+        pass
 
     # Simulation fallback
     if not is_x_configured() or publish_mode == "simulate":

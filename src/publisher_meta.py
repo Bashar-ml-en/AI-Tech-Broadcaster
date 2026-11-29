@@ -265,13 +265,13 @@ def diagnose_meta_connection(
     }
 
 
-def build_caption(headline: str, captions_json: Optional[str] = None, max_len: int = 2200) -> str:
+def build_caption(headline: str, captions_json: Optional[str] = None, max_len: int = 2200, platform: str = "instagram") -> str:
     """Format caption with safe word-boundary truncation preserving hashtags and source."""
     caption_text = f"{headline}\n\n#AI #TechNews #Innovation #EraOfAI"
     if captions_json:
         try:
             parsed = json.loads(captions_json)
-            short = parsed.get("short_form")
+            short = parsed.get(platform) or parsed.get("short_form")
             if short:
                 caption_text = short
         except Exception:
@@ -943,7 +943,7 @@ def publish_to_instagram(
     """Publish content specifically to Instagram Professional Account."""
     format_type = post_record.get("format_type", "post")
     headline = post_record.get("headline", "AI Intelligence Update")
-    caption = build_caption(headline, post_record.get("captions_json"))
+    caption = build_caption(headline, post_record.get("captions_json"), platform="instagram")
     media_list = media_refs or []
     primary_media = media_list[0] if media_list else None
 
@@ -1013,7 +1013,7 @@ def publish_to_facebook(
     """Publish content specifically to Facebook Page."""
     format_type = post_record.get("format_type", "post")
     headline = post_record.get("headline", "AI Intelligence Update")
-    caption = build_caption(headline, post_record.get("captions_json"))
+    caption = build_caption(headline, post_record.get("captions_json"), platform="facebook")
     media_list = media_refs or []
     primary_media = media_list[0] if media_list else None
 

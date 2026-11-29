@@ -769,7 +769,7 @@ Respond with ONLY a valid JSON object matching this schema:
     script_keys = ("title", "core_hook", "technical_mechanism", "engineering_implication",
                    "benchmark_or_proof", "forward_question")
     try:
-        return llm_client.generate_json(
+        script = llm_client.generate_json(
             prompt,
             system="You are the Era of AI news desk. You report on AI labs in the third person. Output strictly valid JSON.",
             temperature=0.25,
@@ -777,6 +777,8 @@ Respond with ONLY a valid JSON object matching this schema:
             required_keys=script_keys,
             purpose=f"scriptwriter:{fmt}",
         )
+        from src import hook_engine
+        return hook_engine.improve_hook(script, raw_content, fmt="carousel" if fmt in ("post", "posts", "carousel") else fmt)
     except (llm_client.LLMUnavailable, llm_client.LLMError) as e:
         if not llm_client.allow_template_fallback():
             # Fail closed: no LLM-grounded script means nothing gets published.
@@ -1079,6 +1081,22 @@ def route_format_briefs(
         reels_brief["style"] = explicit_style
         story_brief["style"] = explicit_style
 
+    # Per-platform captions (replaces the shared markdown template), only for formats being produced.
+    from src.caption_writer import write_captions
+    lab = detect_persona(title, url).get("lab", "AI")
+    fields = {"title": title, "hook": hook, "mechanism": mechanism, "implication": implication,
+              "proof": proof, "question": question}
+    wanted = (format_target or "all").lower()
+    for fmt_key, brief in (("post", post_brief), ("reel", reels_brief), ("story", story_brief)):
+        if wanted in ("all", "", fmt_key) or (wanted in ("posts", "carousel") and fmt_key == "post") \
+                or (wanted in ("stories",) and fmt_key == "story") or (wanted == "video" and fmt_key == "reel"):
+            try:
+                brief["platform_captions"] = write_captions(fields, url=url, lab=lab, fmt=fmt_key)
+            except Exception as cap_err:  # never block a render on caption polish
+                logger.warning("Caption writer failed for %s (%s); keeping template captions.", fmt_key, cap_err)
+            brief["hook_variants"] = canonical.get("hook_variants", [])
+            brief["hook_pattern"] = canonical.get("hook_pattern")
+
     return {
         "post": post_brief,
         "reel": reels_brief,
@@ -1342,7 +1360,7 @@ def _evaluate_and_dispatch_asset(
     mirror_already_sent = os.getenv("TELEGRAM_MIRROR", "false").lower() in ("true", "1", "yes")
     if tg_token and tg_chan and not mirror_already_sent:
         try:
-            caption_text = captions.get("short_form", f"{headline}\n\n#AI #EraOfAI")
+            caption_text = captions.get("telegram") or captions.get("short_form", f"{headline}\n\n#AI #EraOfAI")
             local_files = [m.get("local_path") for m in media_refs if m.get("local_path")]
             if format_type == "post" and local_files:
                 tg_res = send_telegram_post_carousel(tg_chan, local_files, caption_text, bot_token=tg_token)

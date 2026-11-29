@@ -150,7 +150,7 @@ def download_and_format_broll(
             "-c:v", "libx264",
             "-pix_fmt", "yuv420p",
             "-preset", "veryfast",
-            "-b:v", "4000k",
+            "-crf", "14",
             str(output_path)
         ]
         res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

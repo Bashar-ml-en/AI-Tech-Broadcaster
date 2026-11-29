@@ -226,7 +226,9 @@ def build_threads_text(post_record: dict, max_len: int = 500) -> str:
         try:
             parsed = json.loads(captions_json)
             # Preference order: microblog > threads > short_form
-            if format_type == "story" and parsed.get("microblog"):
+            if parsed.get("threads"):
+                base_text = parsed["threads"]
+            elif format_type == "story" and parsed.get("microblog"):
                 base_text = parsed["microblog"]
             elif parsed.get("threads"):
                 base_text = parsed["threads"]

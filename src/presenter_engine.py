@@ -29,15 +29,27 @@ class BrandAnchorPresenter:
         self.accent_color = tuple(persona.get("accent_color", (99, 102, 241)))
         self.secondary_color = tuple(persona.get("secondary_color", (14, 165, 233)))
         self.glow_color = tuple(persona.get("glow_color", self.secondary_color))
+        # Stroke/marker scale relative to the 544x960 layout the anchor was designed on.
+        self.k = max(1.0, min(self.w / 544.0, self.h / 960.0))
+        self._stage_cache: Optional[Image.Image] = None
 
     # ------------------------------------------------------------------
     # Stage plate
     # ------------------------------------------------------------------
-    def get_stage_plate(self, pose: str, t: float, amp: float) -> Tuple[Image.Image, Tuple[int, int]]:
-        """Lab stage backdrop with the brand anchor; returns (frame, pointer_xy)."""
-        from src.persona_manager import get_persona_stage_background
-
-        base = get_persona_stage_background(self.persona, target_size=(self.w, self.h)).convert("RGBA")
+    def get_stage_plate(self, pose: str, t: float, amp: float,
+                        backdrop: Optional[Image.Image] = None) -> Tuple[Image.Image, Tuple[int, int]]:
+        """
+        Lab stage backdrop (or `backdrop`, e.g. a blurred official announcement image)
+        with the brand anchor; returns (frame, pointer_xy).
+        """
+        if backdrop is not None and backdrop.size == (self.w, self.h):
+            base = backdrop.convert("RGBA")
+        else:
+            if self._stage_cache is None:  # decode + resize the stage once, not per frame
+                from src.persona_manager import get_persona_stage_background
+                self._stage_cache = get_persona_stage_background(
+                    self.persona, target_size=(self.w, self.h)).convert("RGBA")
+            base = self._stage_cache.copy()
         pointing = pose.upper() in ("POINT", "POINT_ARCHITECTURE", "POINT_BENCHMARKS")
         cx = int(self.w * (0.22 if pointing else 0.5))
         cy = int(self.h * (0.30 if pointing else 0.36))
@@ -69,13 +81,26 @@ class BrandAnchorPresenter:
         amp = max(0.0, min(float(amp), 1.0))
         r = int((min(self.w, self.h) * 0.12) * scale * (1.0 + 0.18 * amp))
 
-        glow = Image.new("RGBA", base_canvas.size, (0, 0, 0, 0))
+        # Soft glow: drawn and blurred on a quarter-res crop around the orb, then upscaled
+        # (same look as a full-canvas blur at a fraction of the cost at 1080x1920).
+        blur_r = max(4, r // 3)
+        half = int(r * 2.4) + 2 * blur_r
+        q = 4
+        gs = max(8, (2 * half) // q)
+        glow = Image.new("RGBA", (gs, gs), (0, 0, 0, 0))
         gd = ImageDraw.Draw(glow)
         for i, alpha in enumerate((60, 40, 22)):
-            rr = int(r * (1.5 + 0.45 * i))
-            gd.ellipse([(center_x - rr, base_y - rr), (center_x + rr, base_y + rr)], fill=(*self.glow_color, alpha))
-        glow = glow.filter(ImageFilter.GaussianBlur(radius=max(4, r // 3)))
-        base_canvas.alpha_composite(glow) if base_canvas.mode == "RGBA" else base_canvas.paste(glow, (0, 0), glow)
+            rr = int(r * (1.5 + 0.45 * i)) / q
+            c = gs / 2.0
+            gd.ellipse([(c - rr, c - rr), (c + rr, c + rr)], fill=(*self.glow_color, alpha))
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=max(1, blur_r / q)))
+        glow = glow.resize((2 * half, 2 * half), Image.Resampling.BILINEAR)
+        gx, gy = center_x - half, base_y - half
+        if base_canvas.mode == "RGBA":
+            base_canvas.alpha_composite(glow, dest=(max(0, gx), max(0, gy)),
+                                        source=(max(0, -gx), max(0, -gy)))
+        else:
+            base_canvas.paste(glow, (gx, gy), glow)
 
         d = ImageDraw.Draw(base_canvas, "RGBA")
         d.ellipse([(center_x - r, base_y - r), (center_x + r, base_y + r)], fill=(*self.accent_color, 235))
@@ -89,7 +114,7 @@ class BrandAnchorPresenter:
             rr = int(r * (1.15 + 1.1 * phase))
             alpha = int(170 * (1.0 - phase) * (0.35 + amp))
             d.ellipse([(center_x - rr, base_y - rr), (center_x + rr, base_y + rr)],
-                      outline=(*self.secondary_color, max(0, min(alpha, 255))), width=2)
+                      outline=(*self.secondary_color, max(0, min(alpha, 255))), width=max(2, int(2 * self.k)))
 
         # Equalizer bars across the orb
         bars = 7
@@ -114,13 +139,16 @@ class BrandAnchorPresenter:
         tx, ty = target_xy
         if math.hypot(tx - fx, ty - fy) < 5:
             return
-        draw.line([(fx, fy), (tx, ty)], fill=(*self.accent_color, 120), width=2)
+        k = self.k
+        lw = max(2, int(2 * k))
+        draw.line([(fx, fy), (tx, ty)], fill=(*self.accent_color, 120), width=lw)
         prog = (t * 2.2) % 1.0
         px, py = int(fx + (tx - fx) * prog), int(fy + (ty - fy) * prog)
-        draw.ellipse([(px - 4, py - 4), (px + 4, py + 4)], fill=(255, 255, 255, 220))
-        impact = 10 + int(4 * math.sin(t * 8.0))
+        dot = int(4 * k)
+        draw.ellipse([(px - dot, py - dot), (px + dot, py + dot)], fill=(255, 255, 255, 220))
+        impact = int((10 + 4 * math.sin(t * 8.0)) * k)
         draw.ellipse([(tx - impact, ty - impact), (tx + impact, ty + impact)],
-                     outline=(*self.accent_color, 200), width=2)
+                     outline=(*self.accent_color, 200), width=lw)
 
 
 FullBodyKeynotePresenter = BrandAnchorPresenter

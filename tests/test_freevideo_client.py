@@ -554,7 +554,7 @@ def test_render_multi_scene_reel_broll_uses_freevideo_only_when_configured(monke
     }
 
     # Stub presenter video via fast lavfi testsrc (10s)
-    def _fast_presenter(directive, audio_path, output_video_path, fps=30, persona=None, spoken_script=""):
+    def _fast_presenter(directive, audio_path, output_video_path, fps=30, persona=None, spoken_script="", **_kw):
         subprocess.run(
             [
                 _ffmpeg_bin(), "-y",

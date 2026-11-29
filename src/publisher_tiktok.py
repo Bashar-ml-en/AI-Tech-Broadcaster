@@ -433,7 +433,7 @@ def build_tiktok_title(post_record: dict, max_len: int = 2200) -> str:
     if captions_json:
         try:
             parsed = json.loads(captions_json)
-            short = parsed.get("short_form") or parsed.get("tiktok")
+            short = parsed.get("tiktok") or parsed.get("short_form")
             if short:
                 title_text = short
         except Exception:

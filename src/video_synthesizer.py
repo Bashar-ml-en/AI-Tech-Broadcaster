@@ -514,28 +514,94 @@ def _draw_themed_hud_card(
         draw.rounded_rectangle([(x0, y0), (x1, y1)], radius=radius, fill=hud_fill, outline=hud_outline, width=width)
 
 
+# ---------------------------------------------------------------------------
+# Encode settings
+# ---------------------------------------------------------------------------
+# Final, platform-facing reels: 1080x1920 H.264 High, CRF 18 with a VBV cap so
+# Instagram/TikTok re-encodes start from a clean, high-bitrate master.
+FINAL_X264_ARGS = [
+    "-c:v", "libx264", "-profile:v", "high", "-preset", os.getenv("REEL_X264_PRESET", "medium"),
+    "-crf", "18", "-maxrate", "10M", "-bufsize", "20M", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+]
+FINAL_AAC_ARGS = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+# Intermediate clips that get re-encoded later (b-roll, the base anchor track):
+# near-lossless and fast so the final pass is the only real quality loss.
+INTERMEDIATE_X264_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p"]
+
+REEL_W, REEL_H = 1080, 1920
+LAYOUT_W, LAYOUT_H = 544, 960  # logical layout grid; drawn at native resolution via _ScaledDraw
+
+
+class _ScaledDraw:
+    """
+    ImageDraw proxy: layout code works in the 544x960 logical grid while every
+    primitive is drawn at native 1080x1920, so text and edges are rendered sharp
+    instead of being upscaled. Fonts passed in must already be native-size.
+    """
+
+    def __init__(self, draw: ImageDraw.ImageDraw, k: float):
+        self._d = draw
+        self.k = k
+
+    def _xy(self, xy):
+        k = self.k
+        if isinstance(xy, (list, tuple)) and xy and isinstance(xy[0], (list, tuple)):
+            return [(p[0] * k, p[1] * k) for p in xy]
+        return [v * k for v in xy]
+
+    def _w(self, kw):
+        if "width" in kw and kw["width"]:
+            kw["width"] = max(1, int(round(kw["width"] * self.k)))
+        return kw
+
+    def rectangle(self, xy, **kw):
+        return self._d.rectangle(self._xy(xy), **self._w(kw))
+
+    def rounded_rectangle(self, xy, radius=0, **kw):
+        return self._d.rounded_rectangle(self._xy(xy), radius=radius * self.k, **self._w(kw))
+
+    def ellipse(self, xy, **kw):
+        return self._d.ellipse(self._xy(xy), **self._w(kw))
+
+    def line(self, xy, **kw):
+        return self._d.line(self._xy(xy), **self._w(kw))
+
+    def text(self, xy, text, **kw):
+        return self._d.text((xy[0] * self.k, xy[1] * self.k), text, **kw)
+
+    def textbbox(self, xy, text, **kw):
+        bb = self._d.textbbox((xy[0] * self.k, xy[1] * self.k), text, **kw)
+        return tuple(v / self.k for v in bb)
+
+
 def render_motion_video(
     directive: Dict[str, Any],
     audio_path: Path,
     output_video_path: Path,
-    width: int = 544,
-    height: int = 960,
+    width: int = REEL_W,
+    height: int = REEL_H,
     fps: int = 30,
     persona: Optional[Dict[str, Any]] = None,
     spoken_script: Optional[str] = None,
+    final_encode: bool = True,
 ) -> str:
     """
-    Render a 9:16 faceless news reel across 4 dynamic animated scenes (upscaled to 1080x1920 30fps):
+    Render a 9:16 faceless news reel across 4 animated scenes, drawn natively at
+    1080x1920 (layout authored on a 544x960 grid) and encoded once at 30fps:
     - Applies `STYLE_THEMES[directive.get("style", "keynote")]` to stage tint, HUD cards,
       lower-third tag, and kinetic subtitle highlight color while keeping the brand-anchor presenter
       fully stabilized (zero box/head shaking).
-    - Scene 1 (0% - 25%): Full Keynote Stage Reveal — Large animated brand-anchor presenter center-stage + Executive Nameplate
-    - Scene 2 (25% - 52%): Split-Screen Holographic Architecture Diagram + brand anchor
-    - Scene 3 (52% - 78%): Live Animated SOTA Benchmark Radar & Metric Bars + brand anchor
-    - Scene 4 (78% - 100%): Executive Close-Up Takeaway & Live Community Poll + Word-by-Word Kinetic Subtitles
+    - Scene 1 (0% - 26%): brand anchor centre stage + headline; official announcement image
+      (when available) as backdrop and inset card with an "Image: <lab>" credit.
+    - Scene 2 (26% - 52%): "How it works" HUD + anchor beacon; announcement image inset.
+    - Scene 3 (52% - 78%): "By the numbers" stat card built only from numbers in `proof_text`.
+    - Scene 4 (78% - 100%): call to action + word-by-word kinetic subtitles.
+    `final_encode=False` writes a near-lossless intermediate (for callers that re-encode).
     """
     duration = get_audio_duration(audio_path)
-    total_frames = max(fps * 8, int(duration * fps))
+    # Video and audio are encoded in one pass with -shortest, so render exactly the
+    # audio's length (ffmpeg stops reading once the audio ends).
+    total_frames = max(fps, int(math.ceil(duration * fps)))
 
     style_name = (directive.get("style") or "keynote").strip().lower()
     theme = get_style_theme(style_name)
@@ -571,42 +637,79 @@ def render_motion_video(
     badge_label = theme["badge_label"]
     lower_third_tag = theme["lower_third_tag"]
 
+    # Layout is authored on the 544x960 grid; k maps it to the native canvas.
+    k = width / float(LAYOUT_W)
+    lw, lh = LAYOUT_W, int(round(height / k))
+
+    def sx(v: float) -> int:
+        return int(round(v * k))
+
     # Pre-compute stabilized atmospheric stage backdrop tint (zero per-frame shaking)
     tint_layer, tint_mask = _build_stage_tint_overlay(width, height, theme)
 
-    temp_raw_video = STAGING_DIR / f"temp_raw_{output_video_path.name}"
+    # Mix narrator voiceover with background music up front so video + audio encode in one pass.
+    balanced_audio_path = STAGING_DIR / f"balanced_{output_video_path.stem}.aac"
+    if audio_path.stem.startswith("balanced_"):
+        final_audio = audio_path
+    else:
+        from src.audio_music_engine import mix_voiceover_with_music
+        try:
+            mix_voiceover_with_music(
+                voiceover_path=audio_path,
+                output_path=balanced_audio_path,
+                persona=persona,
+                headline=headline
+            )
+            final_audio = balanced_audio_path if balanced_audio_path.exists() and balanced_audio_path.stat().st_size > 1000 else audio_path
+        except Exception as mix_err:
+            print(f"[MusicEngine] Audio mix error ({mix_err}); using voiceover alone.")
+            final_audio = audio_path
+
+    output_video_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_video_path.exists():
+        output_video_path.unlink()
+    enc_args = (FINAL_X264_ARGS + FINAL_AAC_ARGS) if final_encode else (INTERMEDIATE_X264_ARGS + ["-c:a", "aac", "-b:a", "192k"])
+    enc_args = [a for a in enc_args if a not in ("-c:v", "libx264", "-pix_fmt", "yuv420p")]
     writer = imageio_ffmpeg.write_frames(
-        str(temp_raw_video),
+        str(output_video_path),
         (width, height),
         fps=fps,
         codec="libx264",
+        quality=None,
+        macro_block_size=1,
         pix_fmt_in="rgb24",
         pix_fmt_out="yuv420p",
+        audio_path=str(final_audio),
+        output_params=enc_args + ["-r", "30", "-shortest"],
         ffmpeg_log_level="error",
     )
     writer.send(None)
 
-    font_brand = get_font(16, bold=True)
-    font_brand_sub = get_font(10, bold=True)
-    font_hl = get_font(22, bold=True)
-    font_name = get_font(20, bold=True)
-    font_body = get_font(15, bold=False)
-    font_badge = get_font(12, bold=True)
-    font_code = get_font(12, bold=False)
-    font_sub = get_font(15, bold=True)
-    font_small = get_font(11, bold=False)
+    # Native-size fonts for logical sizes.
+    def font(size: int, bold: bool = False):
+        return get_font(max(6, int(round(size * k))), bold=bold)
 
-    logo_icon = get_circular_logo(size=32)
+    font_brand = font(16, bold=True)
+    font_brand_sub = font(10, bold=True)
+    font_hl = font(22, bold=True)
+    font_name = font(20, bold=True)
+    font_badge = font(12, bold=True)
+    font_code = font(12, bold=False)
+    font_sub = font(15, bold=True)
+    font_small = font(11, bold=False)
+    font_credit = font(10, bold=True)
 
-    # Load authentic company keynote stage background & brand-anchor presenter
+    logo_icon = get_circular_logo(size=sx(32))
+
+    # Faceless brand-anchor presenter, rendered at native resolution
     from src.presenter_engine import FullBodyKeynotePresenter
     presenter_inst = FullBodyKeynotePresenter(persona, width=width, height=height)
 
     clean_hl = _clean_legacy_boilerplate(headline) or headline
 
     # Grounded HUD text: taken from the scriptwriter output (itself sourced from the article).
-    _measure = ImageDraw.Draw(Image.new("RGB", (8, 8)))
-    _hud_w = (width - 16) - 250 - 28
+    _measure = _ScaledDraw(ImageDraw.Draw(Image.new("RGB", (8, 8))), k)
+    _hud_w = (lw - 16) - 250 - 28
     _points = [p for p in (directive.get("on_screen_points") or []) if p] or [body]
     point_lines: List[str] = []
     for pt in _points:
@@ -615,58 +718,106 @@ def render_motion_video(
     proof_src = (directive.get("proof_text") or "").strip() or "See the official announcement for full details."
     proof_lines = wrap_text(proof_src, font_code, _hud_w, _measure)[:5]
 
+    # Stat card metrics: numbers that appear verbatim in proof_text only.
+    from src.stat_cards import extract_metrics, draw_stat_card
+    metrics = extract_metrics(directive.get("proof_text") or "")
+
+    # Official announcement image (None under pytest / when unavailable / SOURCE_IMAGES=false)
+    hero_backdrop = None
+    hero_card = None
+    hero_credit = ""
+    try:
+        from src.source_visuals import load_source_visual, blurred_backdrop, cover_fit, rounded_mask
+        hero_img, hero_credit = load_source_visual(directive)
+        if hero_img is not None:
+            hero_backdrop = blurred_backdrop(hero_img, (width, height), darken=0.42,
+                                             tint=theme["bg_gradient_top"], tint_alpha=0.40)
+            hw, hh = hero_img.size
+            card_lw = lw - 44
+            card_lh = int(max(220, min(285, card_lw * hh / float(max(1, hw)))))
+            cw, ch = sx(card_lw), sx(card_lh)
+            pad = 1.06  # slow Ken Burns pan inside an oversized crop
+            hero_card = {
+                "big": cover_fit(hero_img, (int(cw * pad), int(ch * pad))),
+                "size": (cw, ch),
+                "mask": rounded_mask((cw, ch), sx(12)),
+                "lh": card_lh,
+            }
+    except Exception as hero_err:
+        print(f"[SourceVisuals] hero image unavailable ({hero_err}); using stage visuals.")
+        hero_backdrop = hero_card = None
+
+    def paste_hero(img: Image.Image, d: "_ScaledDraw", ly0: int, t_rel: float) -> Tuple[int, int]:
+        """Sharp hero card at logical y=ly0 with slow pan; returns logical (y0, y1)."""
+        big = hero_card["big"]
+        cw, ch = hero_card["size"]
+        max_dx, max_dy = big.width - cw, big.height - ch
+        f = max(0.0, min(1.0, t_rel))
+        crop = big.crop((int(max_dx * f), int(max_dy * 0.5), int(max_dx * f) + cw, int(max_dy * 0.5) + ch))
+        ly1 = ly0 + hero_card["lh"]
+        d.rounded_rectangle([(25, ly0 + 4), (lw - 19, ly1 + 4)], radius=12, fill=(4, 8, 16))
+        img.paste(crop, (sx(22), sx(ly0)), hero_card["mask"])
+        d.rounded_rectangle([(22, ly0), (lw - 22, ly1)], radius=12, outline=theme["accent_rgb"], width=2)
+        if hero_credit:
+            bb = d.textbbox((0, 0), hero_credit, font=font_credit)
+            tw = bb[2] - bb[0]
+            d.rounded_rectangle([(lw - 30 - tw - 14, ly1 - 26), (lw - 30, ly1 - 8)], radius=6, fill=(10, 14, 24))
+            d.text((lw - 30 - tw - 7, ly1 - 23), hero_credit, fill=(235, 240, 248), font=font_credit)
+        return ly0, ly1
+
+    stat_font_fn = lambda size, bold: font(size, bold)  # noqa: E731
+
     for f_idx in range(total_frames):
         t = f_idx / fps
         progress = f_idx / total_frames
         amp = float(audio_env[f_idx]) if f_idx < len(audio_env) else 0.3
+        use_hero = hero_card is not None and progress < 0.52
 
         # -------------------------------------------------------------
         # 1. Base Stage Plate with Stabilized Brand-Anchor Presenter
         #    + Subtle Theme-Driven Stage Backdrop Tint (Zero Shaking)
         # -------------------------------------------------------------
+        backdrop = hero_backdrop if use_hero else None
         if progress < 0.26 or progress >= 0.78:
             pose_req = "GREETING" if progress < 0.26 else "INVITE"
-            img, finger_xy = presenter_inst.get_stage_plate(pose_req, t=t, amp=amp)
+            img, finger_xy = presenter_inst.get_stage_plate(pose_req, t=t, amp=amp, backdrop=backdrop)
         else:
-            img, finger_xy = presenter_inst.get_stage_plate("POINT", t=t, amp=amp)
+            img, finger_xy = presenter_inst.get_stage_plate("POINT", t=t, amp=amp, backdrop=backdrop)
 
         if img.mode != "RGB":
             img = img.convert("RGB")
         img = Image.composite(tint_layer, img, tint_mask)
-        draw = ImageDraw.Draw(img)
+        draw = _ScaledDraw(ImageDraw.Draw(img), k)
 
         # -------------------------------------------------------------
         # 2. Top Broadcast Header Bar
         # -------------------------------------------------------------
-        draw.rectangle([(0, 0), (width // 2, 5)], fill=theme["accent_rgb"])
-        draw.rectangle([(width // 2, 0), (width, 5)], fill=sec_clr)
+        draw.rectangle([(0, 0), (lw // 2, 5)], fill=theme["accent_rgb"])
+        draw.rectangle([(lw // 2, 0), (lw, 5)], fill=sec_clr)
 
         draw_card_with_shadow(draw, [(22, 12), (230, 50)], radius=12, fill=hud_fill, outline=hud_outline, width=1)
         if logo_icon:
-            img.paste(logo_icon, (30, 15), mask=logo_icon)
+            img.paste(logo_icon, (sx(30), sx(15)), mask=logo_icon)
         draw.text((70, 16), "ERA OF AI", fill=hud_text, font=font_brand)
         draw.text((70, 33), f"{persona['lab'].upper()} • {badge_label}", fill=accent_clr, font=font_brand_sub)
 
         # Live Speaking Indicator Pill
-        live_pill = [(width - 195, 14), (width - 22, 48)]
+        live_pill = [(lw - 195, 14), (lw - 22, 48)]
         draw.rounded_rectangle(live_pill, radius=16, fill=hud_fill, outline=hud_outline, width=1)
         dot_r = 6 if amp > 0.25 else 4
-        draw.ellipse([(width - 180 - dot_r, 31 - dot_r), (width - 180 + dot_r, 31 + dot_r)], fill=(239, 68, 68))
-        draw.text((width - 166, 23), "AI NEWS DESK", fill=hud_text, font=font_badge)
+        draw.ellipse([(lw - 180 - dot_r, 31 - dot_r), (lw - 180 + dot_r, 31 + dot_r)], fill=(239, 68, 68))
+        draw.text((lw - 166, 23), "AI NEWS DESK", fill=hud_text, font=font_badge)
 
         # Progress Timeline Bar
-        bar_w = int((width - 44) * progress)
-        draw.rectangle([(22, 54), (width - 22, 58)], fill=hud_fill)
+        bar_w = int((lw - 44) * progress)
+        draw.rectangle([(22, 54), (lw - 22, 58)], fill=hud_fill)
         draw.rectangle([(22, 54), (22 + bar_w, 58)], fill=accent_clr)
 
         # -------------------------------------------------------------
-        # 3. Multi-Scene Full-Body Keynote Presenter & Interactive Stage
+        # 3. Scenes
         # -------------------------------------------------------------
         if progress < 0.26 or progress >= 0.78:
-            # =========================================================
-            # SCENE 1 (0-26%) & SCENE 4 (78-100%):
-            # CENTER STAGE FULL-BODY KEYNOTE PRESENTER
-            # =========================================================
+            # SCENE 1 (0-26%) & SCENE 4 (78-100%): centre-stage brand anchor
             scene_tag = (
                 f"{badge_label} // TODAY IN AI"
                 if progress < 0.26
@@ -675,45 +826,42 @@ def render_motion_video(
             draw.rounded_rectangle([(22, 64), (320, 88)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
             draw.text((32, 69), scene_tag, fill=accent_clr, font=font_badge)
 
-            # Overhead Floating Headline Display (Placed cleanly above head)
-            hl_display = clean_hl if progress < 0.26 else cta
-            hl_lines = wrap_text(hl_display, font_hl, width - 64, draw)
+            hl_display = clean_hl if progress < 0.26 else (cta.split("[A]")[0].strip() or cta)
+            hl_lines = wrap_text(hl_display, font_hl, lw - 64, draw)
             yh = 94
             h_card_h = min(2, len(hl_lines)) * 24 + 10
-            _draw_themed_hud_card(draw, [(22, 90), (width - 22, 90 + h_card_h)], theme, radius=10, width=1)
+            _draw_themed_hud_card(draw, [(22, 90), (lw - 22, 90 + h_card_h)], theme, radius=10, width=1)
             for l_str in hl_lines[:2]:
                 draw.text((34, yh + 1), l_str, fill=(0, 0, 0), font=font_hl)
                 draw.text((33, yh), l_str, fill=hud_text, font=font_hl)
                 yh += 24
 
-            # Broadcast Lower-Third Nameplate grounded at Stage Level (y = 735)
+            if use_hero:
+                paste_hero(img, draw, 438, progress / 0.26)
+
+            # Broadcast lower-third nameplate grounded at stage level
             lt_y = 735
             _draw_themed_hud_card(
                 draw,
-                [(width // 2 - 222, lt_y), (width // 2 + 222, lt_y + 54)],
+                [(lw // 2 - 222, lt_y), (lw // 2 + 222, lt_y + 54)],
                 theme,
                 radius=14,
                 width=2,
             )
-            draw.rectangle([(width // 2 - 210, lt_y + 10), (width // 2 - 204, lt_y + 44)], fill=theme["accent_rgb"])
-            draw.text((width // 2 - 193, lt_y + 9), persona["name"].upper(), fill=hud_text, font=font_name)
-            draw.text((width // 2 - 193, lt_y + 32), f"{persona['title']}  •  {lower_third_tag}", fill=hud_muted, font=font_badge)
+            draw.rectangle([(lw // 2 - 210, lt_y + 10), (lw // 2 - 204, lt_y + 44)], fill=theme["accent_rgb"])
+            draw.text((lw // 2 - 193, lt_y + 9), persona["name"].upper(), fill=hud_text, font=font_name)
+            draw.text((lw // 2 - 193, lt_y + 32), f"{persona['title']}  •  {lower_third_tag}", fill=hud_muted, font=font_badge)
 
         elif progress < 0.52:
-            # =========================================================
-            # SCENE 2 (26-52%):
-            # STAGE-LEFT PRESENTER POINTING AT HOLOGRAPHIC ARCHITECTURE
-            # =========================================================
+            # SCENE 2 (26-52%): anchor stage-left pointing at the "how it works" HUD
             draw.rounded_rectangle([(22, 72), (336, 98)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
             draw.text((34, 78), f"{badge_label} // {persona['lab'].upper()} ARCH", fill=accent_clr, font=font_badge)
 
-            # Upper Holographic Architecture Screen on Stage Right
             screen_x0 = 250
-            screen_x1 = width - 16
+            screen_x1 = lw - 16
             _draw_themed_hud_card(draw, [(screen_x0, 104), (screen_x1, 260)], theme, radius=12, width=2)
             draw.text((screen_x0 + 14, 114), "HOW IT WORKS", fill=hud_text, font=font_badge)
 
-            # 3-Node Neural Waveguide
             n1_x = screen_x0 + 38
             n2_x = screen_x0 + 130
             n3_x = screen_x0 + 222
@@ -736,44 +884,52 @@ def render_motion_video(
 
             draw.ellipse([(pkt_x - 5, node_y - 5), (pkt_x + 5, node_y + 5)], fill=(255, 255, 255))
 
-            # Architecture Explanation Bullets inside Hologram
             # Key points come from the grounded script only (never hard-coded claims).
             for li, line in enumerate(point_lines[:3]):
                 draw.text((screen_x0 + 14, 192 + li * 20), line, fill=hud_text, font=font_small)
 
-            # Active Target Coordinate (Core node target)
-            target_xy = (n2_x, node_y)
+            if use_hero:
+                paste_hero(img, draw, 400, (progress - 0.26) / 0.26)
 
-            # Dynamic Optical Beacon Connecting Anchor to the Holographic Pipeline
             presenter_inst.draw_interactive_optical_beacon(
                 base_canvas=img,
                 finger_xy=finger_xy,
-                target_xy=target_xy,
+                target_xy=(sx(n2_x), sx(node_y)),
                 t=t,
             )
 
         else:
-            # =========================================================
-            # SCENE 3 (52-78%):
-            # STAGE-LEFT PRESENTER POINTING AT LIVE BENCHMARK TELEMETRY
-            # =========================================================
+            # SCENE 3 (52-78%): anchor stage-left pointing at the grounded numbers
             draw.rounded_rectangle([(22, 72), (336, 98)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
             draw.text((34, 78), f"{badge_label} // BY THE NUMBERS", fill=accent_clr, font=font_badge)
 
-            screen_x0 = 250
-            screen_x1 = width - 16
-            _draw_themed_hud_card(draw, [(screen_x0, 104), (screen_x1, 260)], theme, radius=12, width=2)
-            draw.text((screen_x0 + 14, 114), "FROM THE ANNOUNCEMENT", fill=hud_text, font=font_badge)
+            screen_x1 = lw - 16
+            if metrics:
+                # Stat card: values + labels verbatim from proof_text.
+                screen_x0 = 236
+                n_show = len(metrics)
+                card_y1 = 470 if len(metrics) > 1 else 400
+                _draw_themed_hud_card(draw, [(screen_x0, 104), (screen_x1, card_y1)], theme, radius=12, width=2)
+                draw.text((screen_x0 + 14, 114), "FROM THE ANNOUNCEMENT", fill=hud_text, font=font_badge)
+                draw_stat_card(
+                    draw, (screen_x0 + 16, 140, screen_x1 - 16, card_y1 - 16), metrics[:n_show],
+                    font_fn=stat_font_fn,
+                    value_rgb=accent_clr, label_rgb=hud_text, track_rgb=hud_outline,
+                    bar_rgb=theme["accent_rgb"], bar_alt_rgb=sec_clr,
+                    big_size=72, row_value_size=40, label_size=15,
+                )
+                target_xy = (sx(screen_x0 + 6), sx(150 + (card_y1 - 150) // 2))
+            else:
+                screen_x0 = 250
+                _draw_themed_hud_card(draw, [(screen_x0, 104), (screen_x1, 260)], theme, radius=12, width=2)
+                draw.text((screen_x0 + 14, 114), "FROM THE ANNOUNCEMENT", fill=hud_text, font=font_badge)
+                # Only text that the grounded script reports; no invented bars or deltas.
+                reveal = min(len(proof_lines), 1 + int(max(0.0, progress - 0.52) / 0.06))
+                for li, line in enumerate(proof_lines[:reveal]):
+                    draw.text((screen_x0 + 14, 142 + li * 22), line, fill=hud_text, font=font_code)
+                active_bench_y = 142 + max(0, reveal - 1) * 22 + 8
+                target_xy = (sx(screen_x1 - 30), sx(active_bench_y))
 
-            # Only text that the grounded script reports; no invented bars or deltas.
-            reveal = min(len(proof_lines), 1 + int(max(0.0, progress - 0.52) / 0.06))
-            for li, line in enumerate(proof_lines[:reveal]):
-                draw.text((screen_x0 + 14, 142 + li * 22), line, fill=hud_text, font=font_code)
-            active_bench_y = 142 + max(0, reveal - 1) * 22 + 8
-            # Target active benchmark progress bar
-            target_xy = (screen_x1 - 30, active_bench_y)
-
-            # Optical Beacon Connecting Anchor to the Benchmark Bar
             presenter_inst.draw_interactive_optical_beacon(
                 base_canvas=img,
                 finger_xy=finger_xy,
@@ -782,13 +938,13 @@ def render_motion_video(
             )
 
         # -------------------------------------------------------------
-        # 3. Synchronized Word-by-Word Highlighted Kinetic Subtitles
+        # 4. Synchronized Word-by-Word Highlighted Kinetic Subtitles
         # -------------------------------------------------------------
         draw_kinetic_subtitles(
             draw=draw,
             words=script_words,
             progress=progress,
-            width=width,
+            width=lw,
             y_pos=812,
             accent_color=caption_hi,
             font_sub=font_sub,
@@ -797,67 +953,25 @@ def render_motion_video(
         )
 
         # -------------------------------------------------------------
-        # 4. Executive Broadcast Footer with Style & AIGC Compliance Badge
+        # 5. Broadcast Footer with AI-generation disclosure
         # -------------------------------------------------------------
-        footer_box = [(22, height - 48), (width - 22, height - 14)]
+        footer_box = [(22, lh - 48), (lw - 22, lh - 14)]
         draw.rounded_rectangle(footer_box, radius=10, fill=hud_fill, outline=hud_outline, width=1)
-        draw.text((34, height - 38), f"Source: {persona['lab']}  •  @Eraof_Ai", fill=hud_text, font=font_small)
-        draw.text((width - 245, height - 38), "AI-generated • Era of AI", fill=hud_muted, font=font_small)
+        draw.text((34, lh - 38), f"Source: {persona['lab']}  •  @Eraof_Ai", fill=hud_text, font=font_small)
+        draw.text((lw - 245, lh - 38), "AI-generated • Era of AI", fill=hud_muted, font=font_small)
 
-        writer.send(np.array(img))
-
-    # Close raw video stream to flush moov atom and release file handle
-    writer.close()
-
-    # Mix narrator voiceover with trending background music (if not already balanced)
-    balanced_audio_path = STAGING_DIR / f"balanced_{output_video_path.stem}.aac"
-    if audio_path.stem.startswith("balanced_"):
-        final_audio = audio_path
-    else:
-        from src.audio_music_engine import mix_voiceover_with_music
         try:
-            mix_voiceover_with_music(
-                voiceover_path=audio_path,
-                output_path=balanced_audio_path,
-                persona=persona,
-                headline=headline
-            )
-            final_audio = balanced_audio_path if balanced_audio_path.exists() and balanced_audio_path.stat().st_size > 1000 else audio_path
-        except Exception as mix_err:
-            print(f"[MusicEngine] Audio mix error ({mix_err}); using voiceover alone.")
-            final_audio = audio_path
+            writer.send(np.asarray(img))
+        except (OSError, BrokenPipeError):
+            break  # encoder already reached the end of the audio (-shortest)
 
-    # Mux video with synthesized narrator voiceover into Full HD 1080x1920 (9:16) 30fps + 44.1kHz Stereo AAC
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    output_video_path.parent.mkdir(parents=True, exist_ok=True)
-    if output_video_path.exists():
-        output_video_path.unlink()
+    # Close the encoder (flushes the moov atom; +faststart moves it to the front)
+    try:
+        writer.close()
+    except (OSError, BrokenPipeError):
+        pass
 
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-i", str(temp_raw_video),
-        "-i", str(final_audio),
-        "-vf", "scale=1080:1920:flags=lanczos,unsharp=3:3:0.5:3:3:0.0",
-        "-r", "30",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "20",
-        "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
-        "-c:a", "aac",
-        "-ar", "44100",
-        "-ac", "2",
-        "-b:a", "192k",
-        "-shortest",
-        str(output_video_path),
-    ]
-    subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-
-    if temp_raw_video.exists():
-        temp_raw_video.unlink()
-    if balanced_audio_path.exists():
-        balanced_audio_path.unlink()
+    balanced_audio_path.unlink(missing_ok=True)
 
     return str(output_video_path)
 

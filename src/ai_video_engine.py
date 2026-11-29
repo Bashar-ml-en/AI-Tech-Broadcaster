@@ -18,6 +18,8 @@ from typing import Dict, Any, Optional
 import imageio_ffmpeg
 from gradio_client import Client, handle_file
 
+from src.video_synthesizer import FINAL_AAC_ARGS, FINAL_X264_ARGS, INTERMEDIATE_X264_ARGS
+
 logger = logging.getLogger("ai_video_engine")
 if not logger.handlers:
     handler = logging.StreamHandler()
@@ -62,10 +64,7 @@ def _transcode_to_broll(source_video: Path, output_path: Path, duration: float =
         "-t", f"{duration:.2f}",
         "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30",
         "-an",
-        "-c:v", "libx264",
-        "-pix_fmt", "yuv420p",
-        "-preset", "veryfast",
-        "-b:v", "4000k",
+        *INTERMEDIATE_X264_ARGS,
         str(output_path),
     ]
     try:
@@ -73,6 +72,88 @@ def _transcode_to_broll(source_video: Path, output_path: Path, duration: float =
         return res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 1000
     except Exception as exc:
         logger.warning("Failed to transcode remote B-roll %s: %s", source_video.name, exc)
+        return False
+
+
+def _render_source_image_broll(
+    hero,
+    credit: str,
+    theme: Dict[str, Any],
+    output_path: Path,
+    duration: float = 6.0,
+    fps: int = 30,
+    width: int = 1080,
+    height: int = 1920,
+    caption: str = "",
+) -> bool:
+    """
+    Scene-2 b-roll from the official announcement image: blurred backdrop, a sharp
+    card with a slow push-in, a "FROM THE ANNOUNCEMENT" tag and an "Image: <lab>" credit.
+    Real product/UI art from the lab instead of stock or procedural footage.
+    """
+    try:
+        import numpy as np
+        from PIL import Image, ImageDraw
+        from src.source_visuals import blurred_backdrop, cover_fit, rounded_mask
+        from src.video_synthesizer import get_font
+
+        bg = blurred_backdrop(hero, (width, height), darken=0.40, tint=theme["bg_gradient_top"], tint_alpha=0.40)
+        card_w = width - 2 * 60
+        hw, hh = hero.size
+        card_h = int(max(420, min(1100, card_w * hh / float(max(1, hw)))))
+        big = cover_fit(hero, (int(card_w * 1.06), int(card_h * 1.06)))
+        mask = rounded_mask((card_w, card_h), 28)
+        x0 = 60
+        y0 = (height - card_h) // 2 - 40
+        accent = theme["accent_rgb"]
+
+        static = bg.copy()
+        d = ImageDraw.Draw(static)
+        d.rounded_rectangle([(x0 + 8, y0 + 14), (x0 + card_w + 8, y0 + card_h + 14)], radius=28, fill=(0, 0, 0))
+        tag_f = get_font(34, bold=True)
+        tag = "FROM THE ANNOUNCEMENT"
+        tb = d.textbbox((0, 0), tag, font=tag_f)
+        d.rounded_rectangle([(x0, y0 - 110), (x0 + tb[2] - tb[0] + 56, y0 - 40)], radius=16, fill=(10, 14, 24),
+                            outline=accent, width=3)
+        d.text((x0 + 28, y0 - 92 - tb[1]), tag, fill=accent, font=tag_f)
+        if caption:
+            from src.video_synthesizer import wrap_text
+            cap_f = get_font(56, bold=True)
+            cy = y0 + card_h + 60
+            for line in wrap_text(caption, cap_f, card_w, d)[:3]:
+                d.text((x0 + 3, cy + 3), line, fill=(0, 0, 0), font=cap_f)
+                d.text((x0, cy), line, fill=(248, 250, 252), font=cap_f)
+                cy += 72
+
+        n = max(1, int(duration * fps))
+        writer = imageio_ffmpeg.write_frames(
+            str(output_path), (width, height), fps=fps, codec="libx264", quality=None, macro_block_size=1,
+            output_params=[a for a in INTERMEDIATE_X264_ARGS if a not in ("-c:v", "libx264", "-pix_fmt", "yuv420p")],
+            ffmpeg_log_level="error",
+        )
+        writer.send(None)
+        cred_f = get_font(28, bold=True)
+        for i in range(n):
+            f = i / float(max(1, n - 1))
+            zoom = 1.06 - 0.06 * f  # slow push-in (never crops more than 6%)
+            cw, ch = int(card_w * zoom), int(card_h * zoom)
+            ox = (big.width - cw) // 2
+            oy = (big.height - ch) // 2
+            crop = big.crop((ox, oy, ox + cw, oy + ch)).resize((card_w, card_h), Image.Resampling.BILINEAR)
+            frame = static.copy()
+            frame.paste(crop, (x0, y0), mask)
+            fd = ImageDraw.Draw(frame)
+            fd.rounded_rectangle([(x0, y0), (x0 + card_w - 1, y0 + card_h - 1)], radius=28, outline=accent, width=4)
+            if credit:
+                cb = fd.textbbox((0, 0), credit, font=cred_f)
+                cx1, cy1 = x0 + card_w - 24, y0 + card_h - 24
+                fd.rounded_rectangle([(cx1 - (cb[2] - cb[0]) - 36, cy1 - 52), (cx1, cy1)], radius=12, fill=(10, 14, 24))
+                fd.text((cx1 - (cb[2] - cb[0]) - 18, cy1 - 40 - cb[1]), credit, fill=(235, 240, 248), font=cred_f)
+            writer.send(np.asarray(frame))
+        writer.close()
+        return output_path.exists() and output_path.stat().st_size > 1000
+    except Exception as exc:
+        logger.warning("Source-image b-roll failed: %s", exc)
         return False
 
 
@@ -113,7 +194,8 @@ def _render_multi_scene_reel(
             output_video_path=base_presenter_path,
             fps=30,
             persona=persona,
-            spoken_script=brief.get("hook_narration", "") + " " + body
+            spoken_script=brief.get("hook_narration", "") + " " + body,
+            final_encode=False,
         )
         if not base_presenter_path.exists() or base_presenter_path.stat().st_size < 10000:
             return False
@@ -122,9 +204,21 @@ def _render_multi_scene_reel(
         #    Try optional remote FreeVideo ONLY when configured; otherwise use Pexels/Procedural.
         keywords = extract_broll_keywords(f"{headline} {body}")
         broll_ready = False
+        # Preferred: the official announcement image (product/UI art from the lab itself).
+        try:
+            from src.source_visuals import load_source_visual
+            from src.style_rotator import get_style_theme
+            hero, credit = load_source_visual(brief)
+            if hero is not None:
+                broll_ready = _render_source_image_broll(hero, credit, get_style_theme(style), broll_clip_path,
+                                                         duration=6.0, caption=headline)
+                if broll_ready:
+                    logger.info("Scene-2 b-roll from official announcement image (%s)", credit)
+        except Exception as src_err:
+            logger.warning("Source-image b-roll unavailable: %s", src_err)
         try:
             from src import freevideo_client
-            if freevideo_client.is_configured():
+            if not broll_ready and freevideo_client.is_configured():
                 broll_prompt = f"{headline}. Visual focus: {', '.join(keywords)} in {style} studio lighting"
                 logger.info("Attempting optional FreeVideo Scene-2 B-roll generation...")
                 if freevideo_client.generate_freevideo_clip(
@@ -168,12 +262,9 @@ def _render_multi_scene_reel(
             "-filter_complex", concat_filter,
             "-map", "[vout]",
             "-map", "2:a",
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-preset", "veryfast",
-            "-b:v", "4000k",
-            "-c:a", "aac",
-            "-b:a", "192k",
+            *FINAL_X264_ARGS,
+            "-r", "30",
+            *FINAL_AAC_ARGS,
             "-shortest",
             str(output_video_path)
         ]
