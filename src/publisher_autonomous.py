@@ -28,9 +28,7 @@ from dotenv import load_dotenv
 from src.publish_types import (
     PlatformResult, DispatchResult, MediaRef, OverallStatus, PlatformName, is_draft_result,
 )
-from src.publisher_meta import publish_to_facebook, publish_to_instagram, is_meta_configured
-from src.publisher_threads import publish_to_threads, is_threads_configured
-from src.publisher_tiktok import publish_to_tiktok, is_tiktok_configured
+from src import platform_registry, runlog
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -41,6 +39,7 @@ load_dotenv(dotenv_path=env_path)
 
 DATABASE_PATH = os.getenv("DATABASE_PATH", str(ROOT_DIR / "storage" / "published_history.db"))
 logger = logging.getLogger("publisher_autonomous")
+runlog.install()
 
 
 def get_prior_platform_results(post_id: int) -> Dict[str, PlatformResult]:
@@ -67,119 +66,19 @@ def _run_platform_worker(
     media_refs: List[MediaRef],
     publish_mode: str
 ) -> PlatformResult:
-    """Execute dispatch for a single platform with full error isolation."""
+    """Execute dispatch for a single platform via the platform registry, with full error isolation.
+
+    Generic rules (same for every platform):
+    - unknown platform            -> skipped / UNKNOWN_PLATFORM
+    - unsupported format_type     -> skipped / UNSUPPORTED_FORMAT (e.g. youtube for non-reels)
+    - live mode, not configured   -> failed / NOT_CONFIGURED
+    Platform specifics (TikTok auto-MP4, YouTube MP4 pick, ...) live in the adapter.
+    """
     start_ts = time.time()
     try:
-        if platform == "facebook":
-            if publish_mode == "live" and not is_meta_configured():
-                return PlatformResult(
-                    platform="facebook",
-                    status="failed",
-                    mode="live",
-                    error_code="NOT_CONFIGURED",
-                    error_message="Meta credentials missing in live mode.",
-                    attempts=1,
-                    latency_ms=0
-                )
-            return publish_to_facebook(post_record, media_refs=media_refs)
-
-        elif platform == "instagram":
-            if publish_mode == "live" and not is_meta_configured():
-                return PlatformResult(
-                    platform="instagram",
-                    status="failed",
-                    mode="live",
-                    error_code="NOT_CONFIGURED",
-                    error_message="Meta credentials missing in live mode.",
-                    attempts=1,
-                    latency_ms=0
-                )
-            return publish_to_instagram(post_record, media_refs=media_refs)
-
-        elif platform == "threads":
-            if publish_mode == "live" and not is_threads_configured():
-                return PlatformResult(
-                    platform="threads",
-                    status="failed",
-                    mode="live",
-                    error_code="NOT_CONFIGURED",
-                    error_message="Threads credentials missing in live mode.",
-                    attempts=1,
-                    latency_ms=0
-                )
-            return publish_to_threads(post_record, media=media_refs)
-
-        elif platform == "tiktok":
-            if publish_mode == "live" and not is_tiktok_configured():
-                return PlatformResult(
-                    platform="tiktok",
-                    status="failed",
-                    mode="live",
-                    error_code="NOT_CONFIGURED",
-                    error_message="TikTok credentials missing in live mode.",
-                    attempts=1,
-                    latency_ms=0
-                )
-            primary_media = media_refs[0] if media_refs else None
-            allow_conv = False
-            if (
-                "PYTEST_CURRENT_TEST" not in os.environ
-                and publish_mode in ("live", "auto")
-                and is_tiktok_configured()
-                and post_record.get("format_type") != "reel"
-            ):
-                has_mp4 = bool(
-                    primary_media
-                    and primary_media.get("local_path")
-                    and str(primary_media["local_path"]).lower().endswith(".mp4")
-                    and Path(primary_media["local_path"]).exists()
-                )
-                if not has_mp4:
-                    try:
-                        from src.video_synthesizer import synthesize_broadcast_video_sync
-                        pid = post_record.get("id", int(time.time()))
-                        headline = post_record.get("headline", "AI Tech Broadcast")
-                        summary = post_record.get("summary_text") or headline
-                        brief_data = {
-                            "headline": headline,
-                            "hook_narration": headline,
-                            "body_narration": summary,
-                            "call_to_action": "Follow @eraofai8 for daily AI breakthroughs.",
-                        }
-                        mp4_path = synthesize_broadcast_video_sync(
-                            brief_data, f"auto_tt_reel_{pid}_{int(time.time())}"
-                        )
-                        if mp4_path and Path(mp4_path).exists():
-                            primary_media = {"local_path": mp4_path, "hosted": False}
-                            allow_conv = True
-                    except Exception as synth_err:
-                        logger.warning("[Dispatcher] TikTok auto-video compilation failed: %s", synth_err)
-                else:
-                    allow_conv = True
-
-            return publish_to_tiktok(post_record, media=primary_media, allow_format_conversion=allow_conv)
-
-        elif platform == "x":
-            from src.publisher_x import is_x_configured, publish_to_x
-            if publish_mode == "live" and not is_x_configured():
-                return PlatformResult(
-                    platform="x",
-                    status="failed",
-                    mode="live",
-                    error_code="NOT_CONFIGURED",
-                    error_message="X (Twitter) credentials missing in live mode.",
-                    attempts=1,
-                    latency_ms=0
-                )
-            return publish_to_x(post_record, media_refs=media_refs)
-
-        elif platform == "youtube":
-            from src.publisher_youtube import publish_to_youtube
-            video = next((m for m in media_refs if str(m.get("local_path", "")).lower().endswith(".mp4")), None)
-            return publish_to_youtube(post_record, media=video)
-
-        else:
-            return PlatformResult(
+        adapter = platform_registry.get(platform)
+        if adapter is None:
+            return _stamp(PlatformResult(
                 platform=platform,  # type: ignore
                 status="skipped",
                 mode="live" if publish_mode == "live" else "simulated",
@@ -187,12 +86,21 @@ def _run_platform_worker(
                 error_message=f"Platform '{platform}' is not recognized.",
                 attempts=0,
                 latency_ms=0
-            )
+            ))
+
+        fmt = platform_registry.normalize_format(post_record)
+        if not adapter.supports(fmt):
+            return _stamp(adapter.unsupported_result(fmt, publish_mode))
+
+        if publish_mode == "live" and not adapter.is_configured():
+            return _stamp(adapter.not_configured_result())
+
+        return _stamp(adapter.publish(post_record, media_refs, publish_mode=publish_mode))
 
     except Exception as e:
         latency = int((time.time() - start_ts) * 1000)
         logger.exception("[Dispatcher] Exception in worker for platform %s: %s", platform, e)
-        return PlatformResult(
+        return _stamp(PlatformResult(
             platform=platform,  # type: ignore
             status="failed",
             mode="live" if publish_mode == "live" else "simulated",
@@ -200,7 +108,16 @@ def _run_platform_worker(
             error_message=str(e),
             attempts=1,
             latency_ms=latency
-        )
+        ))
+
+
+def _stamp(result: Any) -> Any:
+    """Record the active run id on a PlatformResult (no-op when no run is active)."""
+    rid = runlog.current_run_id()
+    if rid and isinstance(result, dict) and not result.get("run_id"):
+        result = dict(result)
+        result["run_id"] = rid
+    return result
 
 
 def compute_overall_status(results: List[PlatformResult]) -> OverallStatus:
@@ -277,10 +194,22 @@ def dispatch_autonomous_broadcast(
     Master omnichannel entry point for publishing across Facebook, Instagram, Threads, and TikTok.
 
     Idempotent, concurrent, and isolated across platforms.
+
+    Runs inside the caller's runlog run (e.g. the scheduler's "cycle"); when none is
+    active a "dispatch" run is opened, so every log line and PlatformResult carries run_id.
     """
+    runlog.install()  # idempotent; picks up handlers configured after import
+    with runlog.ensure_run("dispatch"):
+        return _dispatch(post_id, post_record, media)
+
+
+def _dispatch(
+    post_id: int,
+    post_record: Dict[str, Any],
+    media: Optional[List[MediaRef]] = None
+) -> DispatchResult:
     publish_mode = os.getenv("PUBLISH_MODE", "simulate").lower()
-    enabled_str = os.getenv("ENABLED_PLATFORMS", "facebook,instagram,threads,tiktok")
-    enabled_platforms = [p.strip().lower() for p in enabled_str.split(",") if p.strip()]
+    enabled_platforms = platform_registry.enabled_platforms()
 
     media_list = media or []
     prior_results = get_prior_platform_results(post_id)
@@ -346,7 +275,7 @@ def dispatch_autonomous_broadcast(
         logger.info("[Dispatcher] Dispatching post #%s to platforms concurrently: %s", post_id, platforms_to_run)
         with ThreadPoolExecutor(max_workers=min(len(platforms_to_run), 4)) as executor:
             future_to_platform = {
-                executor.submit(_run_platform_worker, p, post_record, media_list, publish_mode): p
+                runlog.submit_in_context(executor, _run_platform_worker, p, post_record, media_list, publish_mode): p
                 for p in platforms_to_run
             }
             for future in as_completed(future_to_platform):
@@ -365,6 +294,9 @@ def dispatch_autonomous_broadcast(
                         attempts=1,
                         latency_ms=0
                     ))
+
+    # Every result (including idempotency skips) carries the run id for tracing.
+    final_results = [_stamp(r) for r in final_results]
 
     # 3. Compute overall status
     overall = compute_overall_status(final_results)
@@ -386,7 +318,8 @@ def dispatch_autonomous_broadcast(
             "mode": r.get("mode"),
             "latency_ms": r.get("latency_ms", 0),
             "error_code": r.get("error_code"),
-            "note": r.get("note")
+            "note": r.get("note"),
+            "run_id": r.get("run_id"),
         }
         logger.info(json.dumps(log_payload))
 

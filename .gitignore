@@ -45,3 +45,6 @@ storage/scheduler_state.json
 storage/tiktok_cooldown.json
 storage/staging/
 storage/youtube_cooldown.json
+storage/brain_plan.json
+storage/experiment_policy.json
+storage/reports/

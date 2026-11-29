@@ -65,6 +65,8 @@ def intervals() -> Dict[str, int]:
         "post": max(60, _env_int("SCHEDULE_POST_MINUTES", 60) * 60),
         "engage": max(60, _env_int("SCHEDULE_ENGAGE_MINUTES", 15) * 60),
         "insights": max(300, _env_int("SCHEDULE_INSIGHTS_HOURS", 6) * 3600),
+        "plan": max(900, _env_int("BRAIN_PLAN_HOURS", 6) * 3600),
+        "review": max(3600, _env_int("REVIEW_INTERVAL_DAYS", 7) * 86400),
     }
 
 
@@ -189,6 +191,18 @@ class Scheduler:
 
         self.status["phase"] = f"running:{fmt}"
         try:
+            from src import runlog
+            ctx = runlog.run_context(f"cycle-{fmt}")
+        except Exception:  # runlog optional
+            import contextlib
+            ctx = contextlib.nullcontext()
+        with ctx:
+            return self._run_cycle_inner(fmt, now, candidates)
+
+    def _run_cycle_inner(self, fmt: str, now: float, candidates: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        from src import pipeline
+
+        try:
             if candidates is not None:
                 res = pipeline.execute_broadcast_cycle(target_format=fmt, candidates_override=candidates)
             else:
@@ -239,7 +253,36 @@ class Scheduler:
         cap = self._cap_reached(fmt, now)
         if cap:
             return {"status": "capped", "reason": cap}
+        if _env_true("ENABLE_BRAIN"):
+            from src import brain
+
+            slot = brain.next_slot_for(fmt, now)
+            if slot:
+                logger.info("[Scheduler] %s from brain plan: %s (angle: %s)",
+                            fmt, slot["story"]["headline"], slot.get("angle") or "-")
+                res = self._run_cycle(fmt, now, candidates=[brain.candidate_from_slot(slot)])
+                brain.complete_slot(slot["index"], res)
+                return {**res, "planned": True}
+            if brain.load_plan(now) is not None:
+                # The editor has a current plan with nothing for this format: publishing less
+                # beats filling the slot with weak stories. (Breaking news still uses the radar lane.)
+                return {"status": "editor_skipped", "reason": f"no {fmt} worth publishing in the current plan"}
         return self._run_cycle(fmt, now)
+
+    @staticmethod
+    def run_plan(now: float) -> Dict[str, Any]:
+        if not _env_true("ENABLE_BRAIN"):
+            return {"status": "disabled"}
+        from src import brain
+
+        plan = brain.make_plan(now)
+        return {"status": plan["mode"], "slots": len(plan["slots"]), "rejected": len(plan["rejected"])}
+
+    @staticmethod
+    def run_review() -> Dict[str, Any]:
+        from src import kpi
+
+        return kpi.weekly_review(send_telegram=_env_true("REVIEW_SEND_TELEGRAM"))
 
     @staticmethod
     def run_engage() -> Dict[str, Any]:
@@ -279,6 +322,10 @@ class Scheduler:
                 self.state.mark(job, now)
                 self.state.save()
 
+        # 0. Editor-in-chief plans the next hours before anything is published.
+        if due("plan"):
+            guarded("plan", lambda: self.run_plan(now))
+
         # 1. Breaking-news fast lane first: speed matters most.
         if due("radar"):
             guarded("radar", lambda: self.run_radar(now))
@@ -296,6 +343,8 @@ class Scheduler:
             guarded("engage", self.run_engage)
         if due("insights"):
             guarded("insights", self.run_insights)
+        if due("review"):
+            guarded("review", self.run_review)
 
         self.status["last_tick"] = now
         return outcome
@@ -304,7 +353,8 @@ class Scheduler:
         """On a brand-new state file, spread the first runs out instead of firing everything at boot."""
         now = now if now is not None else time.time()
         iv = intervals()
-        offsets = {"radar": 30, "story": 60, "reel": 180, "post": 300, "engage": 120, "insights": 600}
+        offsets = {"plan": 20, "radar": 30, "story": 60, "reel": 180, "post": 300, "engage": 120,
+                   "insights": 600, "review": 3600}
         changed = False
         for job, off in offsets.items():
             if self.state.last(job) is None:

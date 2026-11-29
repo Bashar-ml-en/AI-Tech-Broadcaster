@@ -6,7 +6,9 @@ Flow (only when an LLM is configured; otherwise the scriptwriter hook stays):
   2. FILTER    deterministically: length, banned clichés, impersonation, ungrounded numbers.
   3. JUDGE     with a *separate* LLM call (generator != judge), scored on scroll-stop,
                specificity and truth.
-  4. PICK      the best; keep all variants on the script for later A/B analysis.
+  4. PICK      among variants scoring >= HOOK_MIN_SCORE via the hook_pattern experiment
+               bandit (src/experiments.py; top score when it has no opinion); keep all
+               variants on the script for later A/B analysis.
 
 Patterns are described abstractly (no copied creator lines) so the model writes
 fresh hooks every time.
@@ -110,6 +112,35 @@ Respond with JSON: {{"scores": [{{"index": <i>, "overall": <number>}}, ...]}}"""
     return scores
 
 
+def _select_variant(ranked: List[tuple], min_score: float) -> tuple:
+    """
+    Pick among judge-eligible variants (score >= min_score) with the experiment bandit
+    over hook patterns, so winning patterns get used more while others keep being
+    tested. Falls back to the top-scored variant when the bandit has no opinion,
+    fails, or fewer than two patterns are eligible. Returns (variant, score, selection).
+    """
+    top, top_score = ranked[0]
+    eligible = [(c, s) for c, s in ranked if s >= min_score]
+    patterns = []
+    for c, _ in eligible:
+        p = str(c.get("pattern") or "").strip().lower()
+        if p and p not in patterns:
+            patterns.append(p)
+    if len(patterns) < 2:
+        return top, top_score, "top_score"
+    try:
+        from src import experiments
+        default = str(top.get("pattern") or "").strip().lower() or None
+        arm = experiments.choose_arm("hook_pattern", patterns, default=default)
+    except Exception as exc:  # noqa: BLE001 - selection must never break scripting
+        logger.warning("[Hooks] experiment selection failed: %s", exc)
+        return top, top_score, "top_score"
+    for c, s in eligible:  # ranked order: best-scored variant of the chosen pattern
+        if str(c.get("pattern") or "").strip().lower() == arm:
+            return c, s, ("top_score" if c is top else "experiment")
+    return top, top_score, "top_score"
+
+
 def improve_hook(script: Dict[str, Any], source_text: str, fmt: str = "reel",
                  n: Optional[int] = None) -> Dict[str, Any]:
     """
@@ -134,13 +165,15 @@ def improve_hook(script: Dict[str, Any], source_text: str, fmt: str = "reel",
             return script
         scores = _judge(valid, script, fmt)
         ranked = sorted(zip(valid, scores), key=lambda x: x[1], reverse=True)
-        best, best_score = ranked[0]
+        min_score = float(os.getenv("HOOK_MIN_SCORE", "6.5"))
+        best, best_score, selection = _select_variant(ranked, min_score)
         script["hook_variants"] = [dict(c, score=s) for c, s in ranked] + rejected
         script["hook_pattern"] = best["pattern"]
         script["hook_score"] = best_score
-        if best_score >= float(os.getenv("HOOK_MIN_SCORE", "6.5")):
+        script["hook_selection"] = selection
+        if best_score >= min_score:
             script["core_hook"] = best["text"]
-            logger.info("[Hooks] picked %s hook (%.1f): %s", best["pattern"], best_score, best["text"])
+            logger.info("[Hooks] picked %s hook (%.1f, %s): %s", best["pattern"], best_score, selection, best["text"])
         return script
     except (llm_client.LLMError, llm_client.LLMUnavailable) as exc:
         logger.warning("[Hooks] hook optimisation skipped: %s", exc)

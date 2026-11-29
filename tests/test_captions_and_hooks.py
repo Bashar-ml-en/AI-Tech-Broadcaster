@@ -76,6 +76,7 @@ def test_hook_problems():
 
 def test_improve_hook_picks_best_valid_variant(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setenv("EXPERIMENT_EXPLORATION", "0")  # no data + no exploration -> top score
     calls = []
 
     def fake(prompt, **kw):

@@ -88,6 +88,11 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
+try:  # tag every log line with the current run/cycle id for end-to-end tracing
+    from src import runlog
+    runlog.install()
+except Exception:
+    pass
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 DIRECTOR_MODEL = os.getenv("DIRECTOR_MODEL", "gemini-3.8-flash")
@@ -755,6 +760,11 @@ Respond with ONLY a valid JSON object matching this schema:
   "forward_question": "Polarizing short-form comment debate question"
 }}
 """
+    editorial_angle = str(candidate.get("editorial_angle") or "").strip()
+    if editorial_angle:
+        prompt += (f"\n\nEDITORIAL ANGLE (from the editor-in-chief; emphasise this, using ONLY facts in CONTENT):\n"
+                   f"{editorial_angle}\n")
+
     learned_directives = get_active_learned_rules()
     if learned_directives:
         rules_text = "\n".join(f"- {d}" for d in learned_directives)  # already ranked & capped
@@ -1081,6 +1091,9 @@ def route_format_briefs(
         reels_brief["style"] = explicit_style
         story_brief["style"] = explicit_style
 
+    for _b in (post_brief, reels_brief, story_brief):
+        _b["source_category"] = candidate.get("category") or candidate.get("source_category")
+
     # Per-platform captions (replaces the shared markdown template), only for formats being produced.
     from src.caption_writer import write_captions
     lab = detect_persona(title, url).get("lab", "AI")
@@ -1161,7 +1174,7 @@ def stage_rendered_asset(directive: Dict[str, Any]) -> str:
     return upload_res["media_url"]
 
 
-def _record_post_in_db(
+def _record_post_in_db_raw(
     source_url: str,
     headline: str,
     format_type: str,
@@ -1230,6 +1243,21 @@ def _record_post_in_db(
     except Exception as db_err:
         logger.warning("Database insert/upsert failed for %s (%s): %s", headline, format_type, db_err)
         return None
+
+
+def _record_post_in_db(source_url: str, headline: str, format_type: str, media_url: str, hook: str,
+                       body: str, cta: str, captions: Dict[str, Any], payload: Dict[str, Any]) -> Optional[int]:
+    """Record the post, then register its experiment variants (hook pattern, style, format, hour)."""
+    post_id = _record_post_in_db_raw(source_url, headline, format_type, media_url, hook, body, cta, captions, payload)
+    if post_id and "error" not in (payload or {}):
+        try:
+            from src import experiments
+            brief = dict((payload or {}).get("brief") or {})
+            brief.setdefault("format", format_type)
+            experiments.record_post_variants(int(post_id), brief)
+        except Exception as exp_err:  # learning layer must never break publishing
+            logger.debug("Experiment assignment skipped for post %s: %s", post_id, exp_err)
+    return post_id
 
 
 def update_publish_outcome(post_id: int, dispatch_result: Dict[str, Any]) -> None:

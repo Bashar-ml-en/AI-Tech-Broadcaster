@@ -857,6 +857,34 @@ def cmd_sources(hours: float = 72.0, limit: int = 25, as_json: bool = False, hea
     return 0
 
 
+def cmd_brain(plan: bool = False, review: bool = False, send: bool = False, accounts: bool = False) -> int:
+    """Editor-in-chief: make/show today's plan, run the weekly review, or show accounts."""
+    from src import brain
+
+    if accounts:
+        print(json.dumps(brain.tool_accounts(), indent=2, default=str))
+        return 0
+    if review:
+        from src import kpi
+        res = kpi.weekly_review(send_telegram=send)
+        print(res.get("report") or json.dumps(res, indent=2, default=str))
+        return 0
+    if plan:
+        p = brain.make_plan()
+        print(f"\nPlan ({p['mode']}), {len(p['slots'])} slots, budget {p['budget']}")
+        print(f"Focus: {p['notes']}\n")
+        for s in p["slots"]:
+            print(f"  [{s['format']:5}] {s['story']['headline'][:80]}")
+            print(f"          {s['story']['org']} | angle: {s['angle'] or '-'} | why: {s['why'][:90]}")
+        if p["rejected"]:
+            print(f"\nRejected by validation ({len(p['rejected'])}):")
+            for r in p["rejected"][:10]:
+                print(f"  - #{r.get('story_index')} {r.get('format')}: {r['reason']}")
+        return 0
+    print(json.dumps(brain.status(), indent=2, default=str))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="AutoProdcaster Management CLI")
     subparsers = parser.add_subparsers(dest="command", help="Available management commands")
@@ -904,6 +932,12 @@ def build_parser() -> argparse.ArgumentParser:
     sources_parser.add_argument("--limit", type=int, default=25, help="Max signals to print (default: 25)")
     sources_parser.add_argument("--json", action="store_true", help="Print raw JSON")
     sources_parser.add_argument("--health", action="store_true", help="Print per-source health table")
+
+    brain_parser = subparsers.add_parser("brain", help="Editor-in-chief: plan, status, weekly review, accounts")
+    brain_parser.add_argument("--plan", action="store_true", help="Build today's content plan now and print it")
+    brain_parser.add_argument("--review", action="store_true", help="Run the weekly KPI review")
+    brain_parser.add_argument("--send", action="store_true", help="With --review: send the report to the admin Telegram chat")
+    brain_parser.add_argument("--accounts", action="store_true", help="Show all platform accounts and their status")
 
     scan_parser = subparsers.add_parser("scan", help="Run immediate broadcast cycle")
     scan_parser.add_argument("--format", choices=["post", "reel", "story", "all"], default="all", help="Target broadcast format")
@@ -976,6 +1010,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     elif args.command == "styles":
         return cmd_styles(stats=getattr(args, "stats", True))
+    elif args.command == "brain":
+        return cmd_brain(plan=args.plan, review=args.review, send=args.send, accounts=args.accounts)
     elif args.command == "sources":
         return cmd_sources(hours=args.hours, limit=args.limit, as_json=args.json, health=args.health)
     elif args.command == "research":

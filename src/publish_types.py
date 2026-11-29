@@ -78,6 +78,8 @@ class PlatformResult(TypedDict, total=False):
     latency_ms: int
     note: Optional[str]
     request_preview: Optional[Dict[str, Any]]
+    # Correlation id of the run/cycle that produced this result (src/runlog.py).
+    run_id: Optional[str]
 
 
 class DispatchResult(TypedDict):

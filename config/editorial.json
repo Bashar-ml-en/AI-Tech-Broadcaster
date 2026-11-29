@@ -1,0 +1,19 @@
+{
+  "mission": "Fast, accurate, visual AI updates for developers and builders. Official sources only.",
+  "daily_targets": {
+    "reel": 3,
+    "post": 2,
+    "story": 3
+  },
+  "max_per_org_per_day": 2,
+  "format_rules": {
+    "reel": "model launches and product releases people can try; strongest visual hook",
+    "post": "methods, research and technical deep-dives that reward a 7-slide explanation",
+    "story": "quick updates, tooling releases, community-trending items, polls"
+  },
+  "avoid": [
+    "funding/IPO/lawsuit news unless it changes what developers can use",
+    "pure marketing posts"
+  ],
+  "plan_ttl_hours": 6
+}
