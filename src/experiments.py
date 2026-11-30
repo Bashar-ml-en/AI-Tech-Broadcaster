@@ -206,6 +206,9 @@ def record_post_variants(post_id: int, brief: Dict[str, Any], db_path: Optional[
             "format": brief.get("format") or brief.get("format_type"),
             "hour_bucket": hour_bucket(ts),
             "source_category": brief.get("source_category"),
+            "layout_family": brief.get("layout_family"),
+            "cta_variant": brief.get("cta_variant"),
+            "deck_type": brief.get("deck_type"),
         }
         for dim, val in candidates.items():
             if val is None or str(val).strip() == "":

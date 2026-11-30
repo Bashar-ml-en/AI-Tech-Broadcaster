@@ -385,10 +385,11 @@ def test_carousel_deck_applies_styles_and_has_no_fake_percentages(monkeypatch, t
     # Style read from directive["style"] when explicit `style` arg omitted
     directive_news = _sample_directive(style="news_desk")
     slides_news = generate_carousel_deck(directive_news, output_prefix="deck_news")
-    assert len(slides_news) == 7
+    # Variable-length 4:5 deck: cover, standalone hook, one grounded body slide, CTA (never padded).
+    assert len(slides_news) == 4
     for sp in slides_news:
         with Image.open(sp) as im:
-            assert im.size == (1080, 1080)
+            assert im.size == (1080, 1350)
 
     joined = "\n".join(captured_texts)
     for banned in ("81%", "19%", "84%", "16%"):
@@ -397,7 +398,7 @@ def test_carousel_deck_applies_styles_and_has_no_fake_percentages(monkeypatch, t
 
     # Explicit style override works and visually differs from news_desk
     slides_cyber = generate_carousel_deck(directive_news, output_prefix="deck_cyber", style="cyberpunk")
-    assert len(slides_cyber) == 7
+    assert len(slides_cyber) == len(slides_news)
     with Image.open(slides_news[0]) as im_n, Image.open(slides_cyber[0]) as im_c:
         diff = float(np.abs(np.array(im_n, dtype=np.float32) - np.array(im_c, dtype=np.float32)).mean())
         assert diff > 15.0

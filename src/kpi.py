@@ -399,12 +399,12 @@ def _llm_suggestions(kpis: Dict[str, Any], pol: Dict[str, Any]) -> List[str]:
 
 def _send_telegram(text: str) -> Dict[str, Any]:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    channel = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
-    if not token or not chat:
+    if not token:
         return {"sent": False, "reason": "telegram not configured"}
-    if chat.startswith("@") or (channel and chat == channel):
-        return {"sent": False, "reason": "TELEGRAM_CHAT_ID looks like the public channel; refusing"}
+    from src.telegram_reply_gate import private_admin_chat_id
+    chat = private_admin_chat_id()
+    if not chat:
+        return {"sent": False, "reason": "no private admin chat (channel/group ids are refused); refusing"}
     import httpx
     try:
         res = httpx.post(f"https://api.telegram.org/bot{token}/sendMessage",

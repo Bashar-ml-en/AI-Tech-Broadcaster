@@ -14,6 +14,7 @@ NOW = datetime(2026, 11, 29, 15, 0, tzinfo=timezone.utc).timestamp()
 def env(monkeypatch, tmp_path):
     monkeypatch.setenv("ENABLE_CHRONO_SCHEDULER", "false")
     monkeypatch.setenv("ENABLE_BREAKING_LANE", "true")
+    monkeypatch.setenv("STORY_MODE", "per_story")  # daily brief: test_format_pipeline.py
     monkeypatch.setenv("ENABLE_BRAIN", "false")  # mechanics tests; brain covered in test_brain.py
     for k in ("MAX_STORIES_PER_DAY", "MAX_REELS_PER_DAY", "MAX_POSTS_PER_DAY", "MAX_TOTAL_PER_DAY"):
         monkeypatch.delenv(k, raising=False)

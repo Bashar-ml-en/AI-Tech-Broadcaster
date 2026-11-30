@@ -683,7 +683,7 @@ CONTENT:
 {raw_content[:4000]}
 
 STRICT RULES:
-1. Under 110 words total across all 6 fields.
+1. Under 110 words across the 6 text fields; key_points may add up to 200 more words.
 2. Tone: Senior Staff AI Architect writing for engineering teams and ML researchers.
 3. Focus deeply on internal architectural mechanics, system bottlenecks solved, memory/compute efficiency, and deployment specs.
 4. Title: Authoritative engineering title (e.g., "[Architecture] DeepSeek-R1 Latent Attention Mechanics" or "Technical Breakdown: Claude 3.7 Reasoning Graph").
@@ -700,7 +700,9 @@ Respond with ONLY a valid JSON object matching this schema:
   "technical_mechanism": "Internal mechanism and algorithmic leap (1-2 sentences)",
   "engineering_implication": "Serving footprint, VRAM requirements, and framework integration",
   "benchmark_or_proof": "Measured numbers from CONTENT only, or concrete capability if none",
-  "forward_question": "Architectural tradeoff question driving technical comments"
+  "forward_question": "Architectural tradeoff question driving technical comments",
+  "key_points": ["3-8 short points, ONE idea each (15-40 words), only facts from CONTENT, in reading order"],
+  "send_line": "One plain-language sentence: what this means for the viewer (something people forward to a friend)"
 }}
 """
     elif fmt in ["story", "stories"]:
@@ -728,7 +730,8 @@ Respond with ONLY a valid JSON object matching this schema:
   "technical_mechanism": "Single sentence takeaway on the mechanism",
   "engineering_implication": "Immediate developer impact",
   "benchmark_or_proof": "Metric from CONTENT, or key capability if none",
-  "forward_question": "Interactive A/B poll question"
+  "forward_question": "Interactive A/B poll question",
+  "send_line": "One plain-language sentence: what this means for the viewer"
 }}
 """
     else:  # reel / video / general
@@ -740,7 +743,7 @@ CONTENT:
 {raw_content[:4000]}
 
 STRICT RULES:
-1. STRICTLY under 85 words total across all 6 fields.
+1. 90-120 words total across the spoken fields (a 35-55 second video). Never exceed 130 words.
 2. Written for the ear: spoken-word pacing, urgent rhythm, zero throat-clearing (never say 'Today' or 'In this video').
 3. Sound-off hook: The first beat MUST be visual/text readable in 1.5 seconds.
 4. Title: High-energy headline that is literally true for this update (no exaggeration beyond CONTENT).
@@ -757,7 +760,8 @@ Respond with ONLY a valid JSON object matching this schema:
   "technical_mechanism": "Spoken-word punchy explanation of the breakthrough",
   "engineering_implication": "What this immediately changes for software developers today",
   "benchmark_or_proof": "Benchmark stat copied from CONTENT, or concrete capability if none",
-  "forward_question": "Polarizing short-form comment debate question"
+  "forward_question": "Polarizing short-form comment debate question",
+  "send_line": "One quotable plain-language verdict: what this means for the viewer (spoken near the end)"
 }}
 """
     editorial_angle = str(candidate.get("editorial_angle") or "").strip()
@@ -985,6 +989,54 @@ def _render_deck_with_style(
     return render_fn(directive, output_prefix)
 
 
+def _plan_deck(canonical: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
+    """Deck type, grounded key points, send line, layout family and CTA variant for a story."""
+    import hashlib
+    from src.grounding import ungrounded_numbers
+
+    grounded = [str(candidate.get("summary") or ""), str(candidate.get("headline") or ""),
+                *(str(canonical.get(k) or "") for k in ("title", "core_hook", "technical_mechanism",
+                                                          "engineering_implication", "benchmark_or_proof"))]
+
+    def ok(text: str) -> bool:
+        return bool(text and text.strip()) and not ungrounded_numbers(text, grounded)
+
+    raw_points = canonical.get("key_points") or []
+    if isinstance(raw_points, str):
+        raw_points = [raw_points]
+    points = [str(x).strip() for x in raw_points if isinstance(x, (str, int, float)) and ok(str(x))]
+    if not points:  # fall back to the grounded script fields
+        points = [x for x in (canonical.get("technical_mechanism"), canonical.get("engineering_implication"),
+                              canonical.get("benchmark_or_proof")) if x and ok(str(x))]
+    points = [p for i, p in enumerate(points) if p.lower() not in (q.lower() for q in points[:i])][:8]
+
+    send_line = str(canonical.get("send_line") or "").strip()
+    if not ok(send_line):
+        send_line = str(canonical.get("engineering_implication") or "").strip()
+
+    age = candidate.get("age_hours")
+    sig = str(candidate.get("signal_type") or "")
+    if sig in ("model_release", "product_launch") and (age is None or float(age) <= 6):
+        deck_type = "breaking"
+    elif candidate.get("is_roundup") or len(points) >= 8:
+        deck_type = "roundup"
+    else:
+        deck_type = "explainer"
+
+    seed = int(hashlib.sha1(str(canonical.get("title") or candidate.get("url") or "").encode()).hexdigest(), 16)
+    families = ["cards", "editorial", "data"]
+    layout = families[seed % 3]
+    cta = "send" if seed % 2 == 0 else "save"
+    try:  # let the bandit learn which layouts / CTAs grow the account (falls back to the hash)
+        from src import experiments
+        layout = experiments.choose_arm("layout_family", families, default=layout) or layout
+        cta = experiments.choose_arm("cta_variant", ["send", "save"], default=cta) or cta
+    except Exception:
+        pass
+    return {"deck_type": deck_type, "key_points": points, "send_line": send_line,
+            "layout_family": layout, "cta_variant": cta}
+
+
 def route_format_briefs(
     canonical: Dict[str, Any],
     candidate: Dict[str, Any],
@@ -1094,11 +1146,21 @@ def route_format_briefs(
     for _b in (post_brief, reels_brief, story_brief):
         _b["source_category"] = candidate.get("category") or candidate.get("source_category")
 
+    # Researched format spec (reports/AI news social format playbook.md): variable decks,
+    # a forwardable "send line", rotating layout families and single-CTA endings.
+    deck = _plan_deck(canonical, candidate)
+    for _b in (post_brief, reels_brief, story_brief):
+        _b["send_line"] = deck["send_line"]
+    post_brief.update({k: deck[k] for k in ("deck_type", "key_points", "layout_family", "cta_variant")})
+    reels_brief["on_screen_points"] = (deck["key_points"][:2] or reels_brief.get("on_screen_points"))
+    if deck["send_line"] and deck["send_line"].strip().lower() not in reels_brief["body_narration"].lower():
+        reels_brief["body_narration"] = f"{reels_brief['body_narration']} {deck['send_line']}".strip()
+
     # Per-platform captions (replaces the shared markdown template), only for formats being produced.
     from src.caption_writer import write_captions
     lab = detect_persona(title, url).get("lab", "AI")
     fields = {"title": title, "hook": hook, "mechanism": mechanism, "implication": implication,
-              "proof": proof, "question": question}
+              "proof": proof, "question": question, "send_line": deck["send_line"]}
     wanted = (format_target or "all").lower()
     for fmt_key, brief in (("post", post_brief), ("reel", reels_brief), ("story", story_brief)):
         if wanted in ("all", "", fmt_key) or (wanted in ("posts", "carousel") and fmt_key == "post") \
@@ -1351,10 +1413,10 @@ def _evaluate_and_dispatch_asset(
 
             # Passive Telegram alert if TELEGRAM_MIRROR is on (admin alert only, never public channel)
             telegram_mirror = os.getenv("TELEGRAM_MIRROR", "false").lower() in ("true", "1", "yes")
-            admin_chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-            channel_id = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+            from src.telegram_reply_gate import private_admin_chat_id
+            admin_chat = private_admin_chat_id()
             bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-            if telegram_mirror and admin_chat and admin_chat != channel_id and not admin_chat.startswith("@") and bot_token:
+            if telegram_mirror and admin_chat and bot_token:
                 try:
                     alert_text = f"🛑 *QUALITY GATE BLOCKED BROADCAST*\nPost #{post_id} ({headline})\nReason: `{reason}`"
                     httpx.post(

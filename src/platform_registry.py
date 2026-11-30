@@ -76,7 +76,15 @@ class PlatformAdapter:
         **opts: Any,
     ) -> PlatformResult:
         mode = (publish_mode or os.getenv("PUBLISH_MODE", "simulate")).lower()
-        return self.invoke(self, post_record, list(media_refs or []), mode, opts)
+        result = self.invoke(self, post_record, list(media_refs or []), mode, opts)
+        try:  # link-in-first-comment for platforms whose captions are link-free
+            from src.first_comment import post_first_comment
+            note = post_first_comment(self.name, dict(result or {}), post_record)
+            if note and isinstance(result, dict):
+                result["note"] = f"{result.get('note') or ''} {note}".strip()
+        except Exception:  # never let the comment affect the publish result
+            pass
+        return result
 
     def health(self, live_ping: bool = False) -> Dict[str, Any]:
         try:

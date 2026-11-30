@@ -534,7 +534,8 @@ def _notify_telegram_inbox_caption(
 ) -> None:
     """Send a Telegram helper alert with the ready-to-paste caption when a video arrives in TikTok Inbox."""
     bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    from src.telegram_reply_gate import private_admin_chat_id
+    chat_id = private_admin_chat_id()  # never the public channel
     if not bot_token or not chat_id or not title:
         return
     handle = (creator_username or "eraofai8").lstrip("@")

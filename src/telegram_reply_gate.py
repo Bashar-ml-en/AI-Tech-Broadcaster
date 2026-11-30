@@ -46,9 +46,20 @@ def _get_bot_token(override: Optional[str] = None) -> str:
     return (raw or "").strip()
 
 
+def private_admin_chat_id(override: Optional[str] = None) -> str:
+    """
+    The only chat internal messages (reports, alerts, approval cards) may go to: a
+    one-to-one chat, whose Telegram id is a POSITIVE number. Channels and groups have
+    negative ids ("-100...") or @handles and are refused, because TELEGRAM_CHAT_ID was
+    once set to the public channel's numeric id and internal reports were published.
+    """
+    raw = override if override is not None else ",".join(
+        (os.getenv("TELEGRAM_CHAT_ID", ""), os.getenv("TELEGRAM_ADMIN_IDS", "")))
+    return next((part.strip() for part in (raw or "").split(",") if part.strip().isdigit()), "")
+
+
 def _get_admin_chat_id(override: Optional[str] = None) -> str:
-    raw = override if override is not None else os.getenv("TELEGRAM_CHAT_ID", "")
-    return (raw or "").strip()
+    return private_admin_chat_id(override)
 
 
 def get_telegram_admin_ids() -> frozenset:
@@ -58,7 +69,8 @@ def get_telegram_admin_ids() -> frozenset:
     to TELEGRAM_CHAT_ID. Empty set means nobody is authorised (fail closed).
     """
     raw = os.getenv("TELEGRAM_ADMIN_IDS", "").strip() or os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    return frozenset(part.strip() for part in raw.split(",") if part.strip())
+    # Positive ids only: allowlisting a channel/group id would make every member an admin.
+    return frozenset(part.strip() for part in raw.split(",") if part.strip().isdigit())
 
 
 def is_telegram_admin(update_obj: Dict[str, Any]) -> bool:

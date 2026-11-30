@@ -81,11 +81,11 @@ def test_carousel_numbers_slide_and_story_numbers_are_grounded(monkeypatch, tmp_
     captured = _spy(monkeypatch)
 
     slides = generate_carousel_deck(_directive(), output_prefix="nums")
-    assert len(slides) == 7
+    assert 4 <= len(slides) <= 7
     # Slide 4 is drawn 4th; isolate its texts by re-rendering only through the deck spy.
     joined = "\n".join(captured)
     assert "71.2%" in joined and "48.5%" in joined and "SWE-bench Verified" in joined
-    ui_counters = re.compile(r"^POSTER 0\d / 07$")
+    ui_counters = re.compile(r"^\d{2}/\d{2}$")  # "03/08" slide numbering
     deck_texts = [t for t in captured if not ui_counters.match(t)]
     # Every number drawn on the deck (apart from page counters) comes from the brief.
     brief_text = " ".join(str(v) for v in _directive().values())

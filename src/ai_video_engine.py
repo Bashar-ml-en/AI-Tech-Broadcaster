@@ -97,14 +97,23 @@ def _render_source_image_broll(
         from src.source_visuals import blurred_backdrop, cover_fit, rounded_mask
         from src.video_synthesizer import get_font
 
+        from src.video_synthesizer import (REEL_SAFE_X0, REEL_SAFE_X1, REEL_SAFE_Y0, REEL_SAFE_Y1,
+                                           wrap_text)
         bg = blurred_backdrop(hero, (width, height), darken=0.40, tint=theme["bg_gradient_top"], tint_alpha=0.40)
-        card_w = width - 2 * 60
+        sx0, sx1 = int(REEL_SAFE_X0 * width / 1080), int(REEL_SAFE_X1 * width / 1080)
+        sy0, sy1 = int(REEL_SAFE_Y0 * height / 1920), int(REEL_SAFE_Y1 * height / 1920)
+        card_w = sx1 - sx0
+        cap_f = get_font(56, bold=True)
+        cap_lines = wrap_text(caption, cap_f, card_w, ImageDraw.Draw(Image.new("RGB", (8, 8))))[:3] if caption else []
+        cap_h = (60 + 72 * len(cap_lines)) if cap_lines else 0
         hw, hh = hero.size
-        card_h = int(max(420, min(1100, card_w * hh / float(max(1, hw)))))
+        # tag (110 px above the card) + card + caption all inside the y safe zone
+        max_card_h = (sy1 - sy0) - 120 - cap_h
+        card_h = int(max(360, min(max_card_h, card_w * hh / float(max(1, hw)))))
         big = cover_fit(hero, (int(card_w * 1.06), int(card_h * 1.06)))
         mask = rounded_mask((card_w, card_h), 28)
-        x0 = 60
-        y0 = (height - card_h) // 2 - 40
+        x0 = sx0
+        y0 = sy0 + 120 + max(0, ((sy1 - sy0) - 120 - card_h - cap_h) // 2)
         accent = theme["accent_rgb"]
 
         static = bg.copy()
@@ -116,11 +125,9 @@ def _render_source_image_broll(
         d.rounded_rectangle([(x0, y0 - 110), (x0 + tb[2] - tb[0] + 56, y0 - 40)], radius=16, fill=(10, 14, 24),
                             outline=accent, width=3)
         d.text((x0 + 28, y0 - 92 - tb[1]), tag, fill=accent, font=tag_f)
-        if caption:
-            from src.video_synthesizer import wrap_text
-            cap_f = get_font(56, bold=True)
+        if cap_lines:
             cy = y0 + card_h + 60
-            for line in wrap_text(caption, cap_f, card_w, d)[:3]:
+            for line in cap_lines:
                 d.text((x0 + 3, cy + 3), line, fill=(0, 0, 0), font=cap_f)
                 d.text((x0, cy), line, fill=(248, 250, 252), font=cap_f)
                 cy += 72

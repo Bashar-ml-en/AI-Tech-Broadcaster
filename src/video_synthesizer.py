@@ -398,9 +398,10 @@ def draw_kinetic_subtitles(
     font_sub: ImageFont.ImageFont,
     bg_color: Tuple[int, int, int] = (8, 12, 24),
     active_text_color: Tuple[int, int, int] = (255, 255, 255),
+    margin: int = 22,
 ):
     """
-    Render viral TikTok/Reels word-by-word highlighted kinetic subtitles.
+    Render viral TikTok/Reels word-by-word highlighted kinetic subtitles (max 2 lines).
     Displays a 6-word window centered on the currently spoken word, highlighting the active word.
     """
     if not words:
@@ -418,7 +419,7 @@ def draw_kinetic_subtitles(
 
     # Subtitle backdrop pill
     draw.rounded_rectangle(
-        [(22, y_pos - 8), (width - 22, y_pos + (68 if line2 else 38))],
+        [(margin, y_pos - 8), (width - margin, y_pos + (68 if line2 else 38))],
         radius=14,
         fill=bg_color,
         outline=accent_color,
@@ -529,6 +530,13 @@ FINAL_AAC_ARGS = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
 INTERMEDIATE_X264_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p"]
 
 REEL_W, REEL_H = 1080, 1920
+# Spec safe zones on the 1080x1920 canvas: all text inside x 90..990, y 260..1660;
+# burned-in captions (max 2 lines) inside y 1150..1500.
+REEL_SAFE_X0, REEL_SAFE_X1 = 90, 990
+REEL_SAFE_Y0, REEL_SAFE_Y1 = 260, 1660
+REEL_CAPTION_Y0, REEL_CAPTION_Y1 = 1150, 1500
+LOOP_CROSSFADE_SEC = 0.4   # end crossfades into the opening frame (loop test)
+VERDICT_END = 0.92         # 78%..92%: verdict (send_line) beat; then the follow CTA
 LAYOUT_W, LAYOUT_H = 544, 960  # logical layout grid; drawn at native resolution via _ScaledDraw
 
 
@@ -591,11 +599,13 @@ def render_motion_video(
     - Applies `STYLE_THEMES[directive.get("style", "keynote")]` to stage tint, HUD cards,
       lower-third tag, and kinetic subtitle highlight color while keeping the brand-anchor presenter
       fully stabilized (zero box/head shaking).
-    - Scene 1 (0% - 26%): brand anchor centre stage + headline; official announcement image
-      (when available) as backdrop and inset card with an "Image: <lab>" credit.
+    - Scene 1 (0% - 26%): the hook as large text from frame 0 (no fade-in) + brand anchor;
+      official announcement image (when available) as backdrop and inset card with credit.
     - Scene 2 (26% - 52%): "How it works" HUD + anchor beacon; announcement image inset.
     - Scene 3 (52% - 78%): "By the numbers" stat card built only from numbers in `proof_text`.
-    - Scene 4 (78% - 100%): call to action + word-by-word kinetic subtitles.
+    - Scene 4 (78% - 92%): verdict beat = `send_line` (falls back to the CTA question),
+      then (92% - end) the follow CTA; the last ~0.4 s crossfades back to frame 0 (loop).
+    All text stays inside x 90..990 / y 260..1660; captions (max 2 lines) in y 1150..1500.
     `final_encode=False` writes a near-lossless intermediate (for callers that re-encode).
     """
     duration = get_audio_duration(audio_path)
@@ -709,7 +719,7 @@ def render_motion_video(
 
     # Grounded HUD text: taken from the scriptwriter output (itself sourced from the article).
     _measure = _ScaledDraw(ImageDraw.Draw(Image.new("RGB", (8, 8))), k)
-    _hud_w = (lw - 16) - 250 - 28
+    _hud_w = (int(math.floor(REEL_SAFE_X1 / k)) - 1) - 236 - 28
     _points = [p for p in (directive.get("on_screen_points") or []) if p] or [body]
     point_lines: List[str] = []
     for pt in _points:
@@ -733,8 +743,8 @@ def render_motion_video(
             hero_backdrop = blurred_backdrop(hero_img, (width, height), darken=0.42,
                                              tint=theme["bg_gradient_top"], tint_alpha=0.40)
             hw, hh = hero_img.size
-            card_lw = lw - 44
-            card_lh = int(max(220, min(285, card_lw * hh / float(max(1, hw)))))
+            card_lw = lw - 2 * (int(math.ceil(REEL_SAFE_X0 / k)) + 1)
+            card_lh = int(max(150, min(200, card_lw * hh / float(max(1, hw)))))
             cw, ch = sx(card_lw), sx(card_lh)
             pad = 1.06  # slow Ken Burns pan inside an oversized crop
             hero_card = {
@@ -755,210 +765,230 @@ def render_motion_video(
         f = max(0.0, min(1.0, t_rel))
         crop = big.crop((int(max_dx * f), int(max_dy * 0.5), int(max_dx * f) + cw, int(max_dy * 0.5) + ch))
         ly1 = ly0 + hero_card["lh"]
-        d.rounded_rectangle([(25, ly0 + 4), (lw - 19, ly1 + 4)], radius=12, fill=(4, 8, 16))
-        img.paste(crop, (sx(22), sx(ly0)), hero_card["mask"])
-        d.rounded_rectangle([(22, ly0), (lw - 22, ly1)], radius=12, outline=theme["accent_rgb"], width=2)
+        m = int(math.ceil(REEL_SAFE_X0 / k)) + 1
+        d.rounded_rectangle([(m + 3, ly0 + 4), (lw - m + 3, ly1 + 4)], radius=12, fill=(4, 8, 16))
+        img.paste(crop, (sx(m), sx(ly0)), hero_card["mask"])
+        d.rounded_rectangle([(m, ly0), (m + cw / k, ly1)], radius=12, outline=theme["accent_rgb"], width=2)
         if hero_credit:
             bb = d.textbbox((0, 0), hero_credit, font=font_credit)
             tw = bb[2] - bb[0]
-            d.rounded_rectangle([(lw - 30 - tw - 14, ly1 - 26), (lw - 30, ly1 - 8)], radius=6, fill=(10, 14, 24))
-            d.text((lw - 30 - tw - 7, ly1 - 23), hero_credit, fill=(235, 240, 248), font=font_credit)
+            d.rounded_rectangle([(lw - m - 8 - tw - 14, ly1 - 26), (lw - m - 8, ly1 - 8)], radius=6, fill=(10, 14, 24))
+            d.text((lw - m - 8 - tw - 7, ly1 - 23), hero_credit, fill=(235, 240, 248), font=font_credit)
         return ly0, ly1
 
     stat_font_fn = lambda size, bold: font(size, bold)  # noqa: E731
+
+    # ---- Safe-zone layout (logical grid) --------------------------------
+    LX0 = int(math.ceil(REEL_SAFE_X0 / k)) + 1
+    LX1 = int(math.floor(REEL_SAFE_X1 / k)) - 1
+    LY0 = int(math.ceil(REEL_SAFE_Y0 / k)) + 1
+    LY1 = int(math.floor(REEL_SAFE_Y1 / k)) - 1
+    HUD_X0 = 236
+    CAP_Y = int(math.ceil(REEL_CAPTION_Y0 / k)) + 60  # 2-line caption pill sits inside y 1150..1500
+    NAME_Y = CAP_Y + 82
+    FOOT_Y0, FOOT_Y1 = LY1 - 40, LY1 - 4
+    ORB_CENTER = (lw // 2, 470)
+    ORB_POINT = (120, 290)
+    orb_r_native = int(min(width, height) * 0.12)
+
+    # Hook / verdict / follow text (grounded brief only; on screen from frame 0, never faded in)
+    hook_text = " ".join(str(directive.get("on_screen_hook") or hook or clean_hl).split())
+    hook_words = hook_text.split()
+    if len(hook_words) > 18:
+        hook_text = " ".join(hook_words[:18]).rstrip(" ,;:-") + "…"
+    send_line = " ".join(str(directive.get("send_line") or "").split())
+    question = (cta.split("[A]")[0].strip() or cta)
+    verdict_text = send_line or question
+    verdict_tag = "WHAT THIS MEANS FOR YOU" if send_line else "YOUR TAKE?"
+    follow_text = "Follow @Eraof_Ai for the AI news that matters"
+
+    def fit_lines(text: str, max_lines: int, start: int, minimum: int, max_w: int):
+        size = start
+        while True:
+            fnt = font(size, bold=True)
+            lines = wrap_text(text, fnt, max_w, _measure)
+            if len(lines) <= max_lines or size <= minimum:
+                return fnt, lines[:max_lines], size
+            size -= 1
+
+    hook_fit = fit_lines(hook_text, 4, 30, 22, (LX1 - LX0) - 28)
+    verdict_fit = fit_lines(verdict_text, 5, 26, 20, (LX1 - LX0) - 28)
+    follow_fit = fit_lines(follow_text, 3, 28, 22, (LX1 - LX0) - 28)
+
+    def stage_plate(pose: str, t: float, amp: float, backdrop, pointing: bool):
+        """Stage + brand anchor at safe-zone-aware positions; returns (frame, pointer_xy)."""
+        if backdrop is not None and backdrop.size == (presenter_inst.w, presenter_inst.h):
+            base = backdrop.convert("RGBA")
+        else:
+            if presenter_inst._stage_cache is None:
+                from src.persona_manager import get_persona_stage_background
+                presenter_inst._stage_cache = get_persona_stage_background(
+                    persona, target_size=(presenter_inst.w, presenter_inst.h)).convert("RGBA")
+            base = presenter_inst._stage_cache.copy()
+        cx, cy = ORB_POINT if pointing else ORB_CENTER
+        presenter_inst.draw_presenter(base, sx(cx), sx(cy), pose, t, amp)
+        return base.convert("RGB"), (sx(cx) + orb_r_native, sx(cy))
+
+    def text_card(d: "_ScaledDraw", y0: int, fit, color) -> int:
+        fnt, lines, size = fit
+        lh_ = int(round(size * 1.18))
+        card_h = lh_ * len(lines) + 22
+        _draw_themed_hud_card(d, [(LX0, y0), (LX1, y0 + card_h)], theme, radius=10, width=1)
+        y = y0 + 10
+        for l_str in lines:
+            d.text((LX0 + 15, y + 1), l_str, fill=(0, 0, 0), font=fnt)
+            d.text((LX0 + 14, y), l_str, fill=color, font=fnt)
+            y += lh_
+        return y0 + card_h
+
+    fade_frames = max(1, int(round(LOOP_CROSSFADE_SEC * fps)))
+    fade_start = total_frames - fade_frames if total_frames > 2 * fade_frames else total_frames
+    first_frame: Optional[Image.Image] = None
 
     for f_idx in range(total_frames):
         t = f_idx / fps
         progress = f_idx / total_frames
         amp = float(audio_env[f_idx]) if f_idx < len(audio_env) else 0.3
         use_hero = hero_card is not None and progress < 0.52
+        centre_scene = progress < 0.26 or progress >= 0.78
 
-        # -------------------------------------------------------------
-        # 1. Base Stage Plate with Stabilized Brand-Anchor Presenter
-        #    + Subtle Theme-Driven Stage Backdrop Tint (Zero Shaking)
-        # -------------------------------------------------------------
+        # 1. Stage plate + brand anchor (stabilized, theme-tinted)
         backdrop = hero_backdrop if use_hero else None
-        if progress < 0.26 or progress >= 0.78:
+        if centre_scene:
             pose_req = "GREETING" if progress < 0.26 else "INVITE"
-            img, finger_xy = presenter_inst.get_stage_plate(pose_req, t=t, amp=amp, backdrop=backdrop)
+            img, finger_xy = stage_plate(pose_req, t, amp, backdrop, pointing=False)
         else:
-            img, finger_xy = presenter_inst.get_stage_plate("POINT", t=t, amp=amp, backdrop=backdrop)
-
+            img, finger_xy = stage_plate("POINT", t, amp, backdrop, pointing=True)
         if img.mode != "RGB":
             img = img.convert("RGB")
         img = Image.composite(tint_layer, img, tint_mask)
         draw = _ScaledDraw(ImageDraw.Draw(img), k)
 
-        # -------------------------------------------------------------
-        # 2. Top Broadcast Header Bar
-        # -------------------------------------------------------------
+        # 2. Header (inside the safe zone)
         draw.rectangle([(0, 0), (lw // 2, 5)], fill=theme["accent_rgb"])
         draw.rectangle([(lw // 2, 0), (lw, 5)], fill=sec_clr)
-
-        draw_card_with_shadow(draw, [(22, 12), (230, 50)], radius=12, fill=hud_fill, outline=hud_outline, width=1)
+        draw_card_with_shadow(draw, [(LX0, LY0), (LX0 + 236, LY0 + 36)], radius=12, fill=hud_fill, outline=hud_outline, width=1)
         if logo_icon:
-            img.paste(logo_icon, (sx(30), sx(15)), mask=logo_icon)
-        draw.text((70, 16), "ERA OF AI", fill=hud_text, font=font_brand)
-        draw.text((70, 33), f"{persona['lab'].upper()} • {badge_label}", fill=accent_clr, font=font_brand_sub)
-
-        # Live Speaking Indicator Pill
-        live_pill = [(lw - 195, 14), (lw - 22, 48)]
+            img.paste(logo_icon, (sx(LX0 + 4), sx(LY0 + 2)), mask=logo_icon)
+        draw.text((LX0 + 42, LY0 + 3), "ERA OF AI", fill=hud_text, font=font_brand)
+        draw.text((LX0 + 42, LY0 + 21), f"{persona['lab'].upper()} • {badge_label}"[:34], fill=accent_clr, font=font_brand_sub)
+        live_pill = [(LX1 - 150, LY0 + 2), (LX1, LY0 + 34)]
         draw.rounded_rectangle(live_pill, radius=16, fill=hud_fill, outline=hud_outline, width=1)
         dot_r = 6 if amp > 0.25 else 4
-        draw.ellipse([(lw - 180 - dot_r, 31 - dot_r), (lw - 180 + dot_r, 31 + dot_r)], fill=(239, 68, 68))
-        draw.text((lw - 166, 23), "AI NEWS DESK", fill=hud_text, font=font_badge)
+        draw.ellipse([(LX1 - 136 - dot_r, LY0 + 18 - dot_r), (LX1 - 136 + dot_r, LY0 + 18 + dot_r)], fill=(239, 68, 68))
+        draw.text((LX1 - 122, LY0 + 10), "AI NEWS DESK", fill=hud_text, font=font_badge)
+        bar_y = LY0 + 42
+        bar_w = int((LX1 - LX0) * progress)
+        draw.rectangle([(LX0, bar_y), (LX1, bar_y + 4)], fill=hud_fill)
+        draw.rectangle([(LX0, bar_y), (LX0 + bar_w, bar_y + 4)], fill=accent_clr)
+        tag_y = bar_y + 10
+        body_y = tag_y + 30
 
-        # Progress Timeline Bar
-        bar_w = int((lw - 44) * progress)
-        draw.rectangle([(22, 54), (lw - 22, 58)], fill=hud_fill)
-        draw.rectangle([(22, 54), (22 + bar_w, 58)], fill=accent_clr)
-
-        # -------------------------------------------------------------
         # 3. Scenes
-        # -------------------------------------------------------------
-        if progress < 0.26 or progress >= 0.78:
-            # SCENE 1 (0-26%) & SCENE 4 (78-100%): centre-stage brand anchor
-            scene_tag = (
-                f"{badge_label} // TODAY IN AI"
-                if progress < 0.26
-                else f"{badge_label} // YOUR TAKE?"
-            )
-            draw.rounded_rectangle([(22, 64), (320, 88)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
-            draw.text((32, 69), scene_tag, fill=accent_clr, font=font_badge)
-
-            hl_display = clean_hl if progress < 0.26 else (cta.split("[A]")[0].strip() or cta)
-            hl_lines = wrap_text(hl_display, font_hl, lw - 64, draw)
-            yh = 94
-            h_card_h = min(2, len(hl_lines)) * 24 + 10
-            _draw_themed_hud_card(draw, [(22, 90), (lw - 22, 90 + h_card_h)], theme, radius=10, width=1)
-            for l_str in hl_lines[:2]:
-                draw.text((34, yh + 1), l_str, fill=(0, 0, 0), font=font_hl)
-                draw.text((33, yh), l_str, fill=hud_text, font=font_hl)
-                yh += 24
-
+        if centre_scene:
+            if progress < 0.26:
+                scene_tag, fit, color = f"{badge_label} // TODAY IN AI", hook_fit, hud_text
+            elif progress < VERDICT_END:
+                scene_tag, fit, color = f"{badge_label} // {verdict_tag}", verdict_fit, hud_text
+            else:
+                scene_tag, fit, color = f"{badge_label} // DAILY AI NEWS", follow_fit, hud_text
+            draw.rounded_rectangle([(LX0, tag_y), (LX0 + 300, tag_y + 24)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
+            draw.text((LX0 + 10, tag_y + 5), scene_tag[:44], fill=accent_clr, font=font_badge)
+            card_end = text_card(draw, body_y, fit, color)
             if use_hero:
-                paste_hero(img, draw, 438, progress / 0.26)
+                paste_hero(img, draw, max(card_end + 14, 372), progress / 0.26)
 
-            # Broadcast lower-third nameplate grounded at stage level
-            lt_y = 735
-            _draw_themed_hud_card(
-                draw,
-                [(lw // 2 - 222, lt_y), (lw // 2 + 222, lt_y + 54)],
-                theme,
-                radius=14,
-                width=2,
-            )
-            draw.rectangle([(lw // 2 - 210, lt_y + 10), (lw // 2 - 204, lt_y + 44)], fill=theme["accent_rgb"])
-            draw.text((lw // 2 - 193, lt_y + 9), persona["name"].upper(), fill=hud_text, font=font_name)
-            draw.text((lw // 2 - 193, lt_y + 32), f"{persona['title']}  •  {lower_third_tag}", fill=hud_muted, font=font_badge)
+            # Lower-third nameplate (brand desk, never a person) below the captions
+            _draw_themed_hud_card(draw, [(lw // 2 - 200, NAME_Y), (lw // 2 + 200, NAME_Y + 46)], theme, radius=14, width=2)
+            draw.rectangle([(lw // 2 - 190, NAME_Y + 8), (lw // 2 - 184, NAME_Y + 38)], fill=theme["accent_rgb"])
+            draw.text((lw // 2 - 174, NAME_Y + 6), persona["name"].upper(), fill=hud_text, font=font_name)
+            plate_sub = f"{persona['title']}  •  {lower_third_tag}"
+            if draw.textbbox((0, 0), plate_sub, font=font_badge)[2] > 360:
+                plate_sub = str(persona["title"])
+            draw.text((lw // 2 - 174, NAME_Y + 28), plate_sub, fill=hud_muted, font=font_badge)
 
         elif progress < 0.52:
-            # SCENE 2 (26-52%): anchor stage-left pointing at the "how it works" HUD
-            draw.rounded_rectangle([(22, 72), (336, 98)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
-            draw.text((34, 78), f"{badge_label} // {persona['lab'].upper()} ARCH", fill=accent_clr, font=font_badge)
-
-            screen_x0 = 250
-            screen_x1 = lw - 16
-            _draw_themed_hud_card(draw, [(screen_x0, 104), (screen_x1, 260)], theme, radius=12, width=2)
-            draw.text((screen_x0 + 14, 114), "HOW IT WORKS", fill=hud_text, font=font_badge)
-
-            n1_x = screen_x0 + 38
-            n2_x = screen_x0 + 130
-            n3_x = screen_x0 + 222
-            node_y = 158
-
+            # SCENE 2: anchor stage-left pointing at the "how it works" HUD
+            draw.rounded_rectangle([(LX0, tag_y), (LX0 + 300, tag_y + 24)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
+            draw.text((LX0 + 10, tag_y + 5), f"{badge_label} // {persona['lab'].upper()} ARCH"[:44], fill=accent_clr, font=font_badge)
+            screen_x0, screen_x1 = HUD_X0, LX1
+            sy0 = body_y
+            _draw_themed_hud_card(draw, [(screen_x0, sy0), (screen_x1, sy0 + 156)], theme, radius=12, width=2)
+            draw.text((screen_x0 + 14, sy0 + 10), "HOW IT WORKS", fill=hud_text, font=font_badge)
+            n1_x, n2_x, n3_x = screen_x0 + 34, screen_x0 + 130, screen_x0 + 226
+            node_y = sy0 + 54
             draw.line([(n1_x, node_y), (n3_x, node_y)], fill=(51, 65, 85), width=2)
-            pkt_prog = ((t * 0.95) % 1.0)
-            pkt_x = int(n1_x + (n3_x - n1_x) * pkt_prog)
-
-            nodes_spec = [
-                (n1_x, "INPUT", accent_clr),
-                (n2_x, "CORE", sec_clr),
-                (n3_x, "VERIFY", (16, 185, 129)),
-            ]
-            for nx, nlabel, nclr in nodes_spec:
+            pkt_x = int(n1_x + (n3_x - n1_x) * ((t * 0.95) % 1.0))
+            for nx, nlabel, nclr in ((n1_x, "INPUT", accent_clr), (n2_x, "CORE", sec_clr), (n3_x, "VERIFY", (16, 185, 129))):
                 pulse_r = 14 + int(2 * abs(math.sin(t * 4 + nx)))
                 draw.ellipse([(nx - pulse_r, node_y - pulse_r), (nx + pulse_r, node_y + pulse_r)], fill=hud_fill, outline=nclr, width=2)
                 draw.ellipse([(nx - 5, node_y - 5), (nx + 5, node_y + 5)], fill=nclr)
                 draw.text((nx - 16, node_y + 18), nlabel, fill=hud_text, font=font_small)
-
             draw.ellipse([(pkt_x - 5, node_y - 5), (pkt_x + 5, node_y + 5)], fill=(255, 255, 255))
-
-            # Key points come from the grounded script only (never hard-coded claims).
             for li, line in enumerate(point_lines[:3]):
-                draw.text((screen_x0 + 14, 192 + li * 20), line, fill=hud_text, font=font_small)
-
+                draw.text((screen_x0 + 14, sy0 + 92 + li * 20), line, fill=hud_text, font=font_small)
             if use_hero:
-                paste_hero(img, draw, 400, (progress - 0.26) / 0.26)
-
+                paste_hero(img, draw, sy0 + 172, (progress - 0.26) / 0.26)
             presenter_inst.draw_interactive_optical_beacon(
-                base_canvas=img,
-                finger_xy=finger_xy,
-                target_xy=(sx(n2_x), sx(node_y)),
-                t=t,
+                base_canvas=img, finger_xy=finger_xy, target_xy=(sx(screen_x0), sx(node_y)), t=t,
             )
 
         else:
-            # SCENE 3 (52-78%): anchor stage-left pointing at the grounded numbers
-            draw.rounded_rectangle([(22, 72), (336, 98)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
-            draw.text((34, 78), f"{badge_label} // BY THE NUMBERS", fill=accent_clr, font=font_badge)
-
-            screen_x1 = lw - 16
+            # SCENE 3: anchor stage-left pointing at the grounded numbers
+            draw.rounded_rectangle([(LX0, tag_y), (LX0 + 300, tag_y + 24)], radius=8, fill=hud_fill, outline=hud_outline, width=1)
+            draw.text((LX0 + 10, tag_y + 5), f"{badge_label} // BY THE NUMBERS"[:44], fill=accent_clr, font=font_badge)
+            screen_x0, screen_x1 = HUD_X0, LX1
+            sy0 = body_y
             if metrics:
-                # Stat card: values + labels verbatim from proof_text.
-                screen_x0 = 236
-                n_show = len(metrics)
-                card_y1 = 470 if len(metrics) > 1 else 400
-                _draw_themed_hud_card(draw, [(screen_x0, 104), (screen_x1, card_y1)], theme, radius=12, width=2)
-                draw.text((screen_x0 + 14, 114), "FROM THE ANNOUNCEMENT", fill=hud_text, font=font_badge)
+                card_y1 = min(CAP_Y - 24, sy0 + (366 if len(metrics) > 1 else 296))
+                _draw_themed_hud_card(draw, [(screen_x0, sy0), (screen_x1, card_y1)], theme, radius=12, width=2)
+                draw.text((screen_x0 + 14, sy0 + 10), "FROM THE ANNOUNCEMENT", fill=hud_text, font=font_badge)
                 draw_stat_card(
-                    draw, (screen_x0 + 16, 140, screen_x1 - 16, card_y1 - 16), metrics[:n_show],
+                    draw, (screen_x0 + 16, sy0 + 36, screen_x1 - 16, card_y1 - 16), metrics,
                     font_fn=stat_font_fn,
                     value_rgb=accent_clr, label_rgb=hud_text, track_rgb=hud_outline,
                     bar_rgb=theme["accent_rgb"], bar_alt_rgb=sec_clr,
                     big_size=72, row_value_size=40, label_size=15,
                 )
-                target_xy = (sx(screen_x0 + 6), sx(150 + (card_y1 - 150) // 2))
+                target_xy = (sx(screen_x0), sx(sy0 + (card_y1 - sy0) // 2))
             else:
-                screen_x0 = 250
-                _draw_themed_hud_card(draw, [(screen_x0, 104), (screen_x1, 260)], theme, radius=12, width=2)
-                draw.text((screen_x0 + 14, 114), "FROM THE ANNOUNCEMENT", fill=hud_text, font=font_badge)
-                # Only text that the grounded script reports; no invented bars or deltas.
+                _draw_themed_hud_card(draw, [(screen_x0, sy0), (screen_x1, sy0 + 156)], theme, radius=12, width=2)
+                draw.text((screen_x0 + 14, sy0 + 10), "FROM THE ANNOUNCEMENT", fill=hud_text, font=font_badge)
                 reveal = min(len(proof_lines), 1 + int(max(0.0, progress - 0.52) / 0.06))
                 for li, line in enumerate(proof_lines[:reveal]):
-                    draw.text((screen_x0 + 14, 142 + li * 22), line, fill=hud_text, font=font_code)
-                active_bench_y = 142 + max(0, reveal - 1) * 22 + 8
-                target_xy = (sx(screen_x1 - 30), sx(active_bench_y))
-
+                    draw.text((screen_x0 + 14, sy0 + 38 + li * 22), line, fill=hud_text, font=font_code)
+                target_xy = (sx(screen_x0), sx(sy0 + 38 + max(0, reveal - 1) * 22 + 8))
             presenter_inst.draw_interactive_optical_beacon(
-                base_canvas=img,
-                finger_xy=finger_xy,
-                target_xy=target_xy,
-                t=t,
+                base_canvas=img, finger_xy=finger_xy, target_xy=target_xy, t=t,
             )
 
-        # -------------------------------------------------------------
-        # 4. Synchronized Word-by-Word Highlighted Kinetic Subtitles
-        # -------------------------------------------------------------
+        # 4. Burned-in captions: max 2 lines, inside y 1150..1500
         draw_kinetic_subtitles(
             draw=draw,
             words=script_words,
             progress=progress,
             width=lw,
-            y_pos=812,
+            y_pos=CAP_Y,
             accent_color=caption_hi,
             font_sub=font_sub,
             bg_color=caption_bg,
             active_text_color=caption_fg,
+            margin=LX0,
         )
 
-        # -------------------------------------------------------------
-        # 5. Broadcast Footer with AI-generation disclosure
-        # -------------------------------------------------------------
-        footer_box = [(22, lh - 48), (lw - 22, lh - 14)]
-        draw.rounded_rectangle(footer_box, radius=10, fill=hud_fill, outline=hud_outline, width=1)
-        draw.text((34, lh - 38), f"Source: {persona['lab']}  •  @Eraof_Ai", fill=hud_text, font=font_small)
-        draw.text((lw - 245, lh - 38), "AI-generated • Era of AI", fill=hud_muted, font=font_small)
+        # 5. Footer with AI-generation disclosure
+        draw.rounded_rectangle([(LX0, FOOT_Y0), (LX1, FOOT_Y1)], radius=10, fill=hud_fill, outline=hud_outline, width=1)
+        draw.text((LX0 + 12, FOOT_Y0 + 11), f"Source: {persona['lab']}  •  @Eraof_Ai"[:40], fill=hud_text, font=font_small)
+        ai_lbl = "AI-generated • Era of AI"
+        ab = draw.textbbox((0, 0), ai_lbl, font=font_small)
+        draw.text((LX1 - 12 - (ab[2] - ab[0]), FOOT_Y0 + 11), ai_lbl, fill=hud_muted, font=font_small)
+
+        # 6. Loop ending: the last ~0.4 s crossfades back to the opening frame
+        if first_frame is None:
+            first_frame = img.copy()
+        elif f_idx >= fade_start:
+            alpha = (f_idx - fade_start + 1) / float(fade_frames)
+            img = Image.blend(img, first_frame, min(1.0, alpha))
 
         try:
             writer.send(np.asarray(img))

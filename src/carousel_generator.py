@@ -1,12 +1,16 @@
 """
-7-Page Poster & Infographic Carousel Generation Engine for AI Tech Broadcaster
-Generates high-retention 7-page poster decks (1080x1080) and 3-slide vertical Story decks
-(1080x1920, 9:16) across rotating visual themes from `src.style_rotator.STYLE_THEMES`:
-- keynote (Executive Keynote Stage)
-- cyberpunk (Cybernetic Lab Neon Dark Terminal)
-- minimalist (Swiss Editorial High-Contrast Light)
-- news_desk (Breaking Broadcast Desk)
-- ZERO audio waves; ZERO fabricated poll percentages; strict IG/TikTok Story safe zones (y=260..1580).
+Carousel, Story and daily Story-brief renderers for Era of AI.
+
+Follows reports/AI news social format playbook.md:
+- Carousels: 1080x1350 (4:5, the widest ratio the IG Graph API accepts; env CAROUSEL_SIZE
+  may select 1080x1440) with every text element inside the centred 3:4 grid crop
+  (x 34..1046). Length by `deck_type` (breaking 4 / explainer 8 / roundup 10), never padded;
+  cover, standalone slide 2, one grounded idea per slide with "03/08" numbering and a
+  source line, optional grounded stat slide, one CTA. Three layout families
+  (cards / editorial / data) themed via `src.style_rotator.STYLE_THEMES`.
+- `generate_story_slides`: per-story 3-frame vertical deck (1080x1920).
+- `generate_daily_story_brief`: daily 3-7 frame brief, strongest story first.
+ZERO fabricated poll percentages; no real people; numbers only from the grounded brief.
 """
 
 import os
@@ -390,263 +394,830 @@ def _stat_colors(theme: Dict[str, Any], dark_card: bool) -> Dict[str, tuple]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Carousel format spec (reports/AI news social format playbook.md)
+# ---------------------------------------------------------------------------
+# Instagram's Graph API accepts 4:5 .. 1.91:1 only, so 4:5 is the publishable
+# default; 3:4 is available for manual use. Every text element stays inside the
+# centred 3:4 profile-grid crop (x 34..1046) with ~60 px inner margins.
+CAROUSEL_SIZES: Dict[str, Tuple[int, int]] = {"1080x1350": (1080, 1350), "1080x1440": (1080, 1440)}
+DEFAULT_CAROUSEL_SIZE = "1080x1350"
+GRID_SAFE_X0, GRID_SAFE_X1 = 34, 1046
+CONTENT_X0, CONTENT_X1 = GRID_SAFE_X0 + 60, GRID_SAFE_X1 - 60  # 94..986
+
+DECK_SLIDE_TARGETS: Dict[str, int] = {"breaking": 4, "explainer": 8, "roundup": 10}
+LEGACY_SLIDE_TARGET = 7  # no deck_type: same length as the old fixed deck (fewer when content is thin)
+MIN_DECK_SLIDES = 3
+LAYOUT_FAMILIES: Tuple[str, ...] = ("cards", "editorial", "data")
+CTA_VARIANTS: Dict[str, str] = {
+    "send": "Send this to a dev who needs it",
+    "save": "Save this for later",
+}
+BRAND_HANDLE = "@Eraof_Ai"
+
+
+def carousel_size() -> Tuple[int, int]:
+    """Carousel canvas from env `CAROUSEL_SIZE` ("1080x1350" default, "1080x1440" for manual use)."""
+    raw = (os.getenv("CAROUSEL_SIZE") or DEFAULT_CAROUSEL_SIZE).strip().lower().replace(" ", "")
+    return CAROUSEL_SIZES.get(raw, CAROUSEL_SIZES[DEFAULT_CAROUSEL_SIZE])
+
+
+def _stable_index(seed: str, n: int, salt: str) -> int:
+    import hashlib
+    digest = hashlib.md5(f"{salt}:{seed}".encode("utf-8")).hexdigest()
+    return int(digest[:8], 16) % max(1, n)
+
+
+def resolve_layout_family(directive: Dict[str, Any]) -> str:
+    fam = str(directive.get("layout_family") or "").strip().lower()
+    if fam in LAYOUT_FAMILIES:
+        return fam
+    return LAYOUT_FAMILIES[_stable_index(directive.get("title") or "", len(LAYOUT_FAMILIES), "layout")]
+
+
+def resolve_cta_variant(directive: Dict[str, Any]) -> str:
+    v = str(directive.get("cta_variant") or "").strip().lower()
+    if v in CTA_VARIANTS:
+        return v
+    return ("send", "save")[_stable_index(directive.get("title") or "", 2, "cta")]
+
+
+def _word_set(text: str) -> set:
+    import re as _re
+    return set(_re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def _mostly_repeats(text: str, shown: List[str], thr: float = 0.6) -> bool:
+    w = _word_set(text)
+    if not w:
+        return True
+    for s in shown:
+        sw = _word_set(s)
+        if sw and len(w & sw) / float(len(w)) >= thr:
+            return True
+    return False
+
+
+def _sentence_chunks(text: str, max_words: int = 40) -> List[str]:
+    """Group whole sentences into chunks of <= max_words (one idea per slide)."""
+    import re as _re
+    out: List[str] = []
+    cur: List[str] = []
+    n = 0
+    for sent in [s.strip() for s in _re.split(r"(?<=[.!?])\s+", (text or "").strip()) if s.strip()]:
+        k = len(sent.split())
+        if k > max_words:
+            if cur:
+                out.append(" ".join(cur))
+                cur, n = [], 0
+            out.append(limit_words(sent, max_words))
+            continue
+        if n + k > max_words and cur:
+            out.append(" ".join(cur))
+            cur, n = [], 0
+        cur.append(sent)
+        n += k
+    if cur:
+        out.append(" ".join(cur))
+    return out
+
+
+def _cover_headline(title: str, hook: str) -> Tuple[str, str]:
+    """6-10 word cover line; returns (headline, which) with which in {"title", "hook"}."""
+    tw, hw = len(title.split()), len(hook.split())
+    if title and tw <= 10:
+        return title, "title"
+    if hook and hw <= 10:
+        return hook, "hook"
+    return limit_words(title or hook, 10), "title"
+
+
+def plan_carousel(directive: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Decide the slide list from grounded content only. Never pads: a thin brief
+    yields fewer slides (minimum 3: cover, standalone hook, CTA).
+    """
+    title = " ".join(str(directive.get("title") or "").split()) or "New AI release"
+    hook = " ".join(str(directive.get("hook_narration") or "").split())
+    send = " ".join(str(directive.get("send_line") or "").split())
+    mech = " ".join(str(directive.get("technical_mechanism") or "").split())
+    impl = " ".join(str(directive.get("engineering_implication") or "").split())
+    proof = " ".join(str(directive.get("proof_text") or "").split())
+    body = " ".join(str(directive.get("body_narration") or "").split())
+    deck_type = str(directive.get("deck_type") or "").strip().lower()
+    target = DECK_SLIDE_TARGETS.get(deck_type, LEGACY_SLIDE_TARGET)
+
+    cover, cover_src = _cover_headline(title, hook)
+    if cover_src == "title":
+        s2_hook = limit_words(hook or title, 25)
+    else:
+        s2_hook = limit_words(title, 25)
+    used_impl = False
+    s2_send = limit_words(send, 30) if send else ""
+    if not s2_send and impl and not _mostly_repeats(impl, [s2_hook]):
+        s2_send, used_impl = limit_words(impl, 30), True
+
+    shown = [cover, s2_hook, s2_send]
+    cands: List[Tuple[str, str]] = []
+    key_points = directive.get("key_points")
+    if isinstance(key_points, (list, tuple)) and any(str(p or "").strip() for p in key_points):
+        for p in key_points:
+            src_url = ""
+            if isinstance(p, dict):
+                src_url = str(p.get("source_url") or p.get("lab") or "")
+                p = p.get("text") or ""
+            p = " ".join(str(p or "").split())
+            if p:
+                cands.append(("KEY POINT", limit_words(p, 40), src_url))
+    else:
+        if mech:
+            cands.append(("WHAT'S NEW", limit_words(mech, 40), ""))
+        for ch in _sentence_chunks(_body_sentences_beyond(body, " ".join([mech, hook]))):
+            cands.append(("HOW IT WORKS", ch, ""))
+        if impl and not used_impl:
+            cands.append(("WHY IT MATTERS", limit_words(impl, 40), ""))
+    points: List[Dict[str, Any]] = []
+    for kicker, text, src_url in cands:
+        if len(text.split()) < 5 or _mostly_repeats(text, shown):
+            continue
+        shown.append(text)
+        pt = {"kind": "point", "kicker": kicker, "text": text}
+        if src_url:
+            pt["source"] = _source_label(src_url) if "://" in src_url else src_url
+        points.append(pt)
+
+    from src.stat_cards import extract_metrics
+    metrics = extract_metrics(proof)
+    stat: Optional[Dict[str, Any]] = None
+    if metrics:
+        stat = {"kind": "stat", "kicker": "BY THE NUMBERS", "metrics": metrics}
+    elif proof and len(proof.split()) >= 5 and not _mostly_repeats(proof, shown):
+        stat = {"kind": "point", "kicker": "BY THE NUMBERS", "text": limit_words(proof, 40)}
+
+    budget = max(0, target - 3)
+    if stat is not None and budget > 0:
+        rest = points[: budget - 1]
+        body_slides = rest[:1] + [stat] + rest[1:]
+    else:
+        body_slides = points[:budget]
+
+    variant = resolve_cta_variant(directive)
+    slides: List[Dict[str, Any]] = [{"kind": "cover", "text": cover}]
+    if deck_type == "roundup":
+        slides[0]["kicker"] = "AI ROUNDUP"
+    slides.append({"kind": "hook", "kicker": "THE SHORT VERSION", "text": s2_hook, "send": s2_send})
+    slides.extend(body_slides)
+    slides.append({"kind": "cta", "variant": variant, "text": CTA_VARIANTS[variant]})
+    total = len(slides)
+    for i, s in enumerate(slides, start=1):
+        s["index"], s["total"] = i, total
+    return {
+        "slides": slides,
+        "family": resolve_layout_family(directive),
+        "cta_variant": variant,
+        "deck_type": deck_type or "default",
+        "metrics": metrics,
+    }
+
+
+def slide_counter(index: int, total: int) -> str:
+    """'03/08' numbering used on every slide after the cover."""
+    return f"{index:02d}/{total:02d}"
+
+
+def _mono_font(size: int, bold: bool = False):
+    for fn, idx in (("/System/Library/Fonts/Menlo.ttc", 1 if bold else 0),
+                    ("/System/Library/Fonts/Supplemental/Courier New Bold.ttf" if bold
+                     else "/System/Library/Fonts/Supplemental/Courier New.ttf", 0),
+                    ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf" if bold
+                     else "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0)):
+        try:
+            return ImageFont.truetype(fn, size, index=idx)
+        except Exception:
+            continue
+    return get_font(size, bold=bold)
+
+
+def _lum(rgb: Tuple[int, int, int]) -> float:
+    return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+
+
+def _ink_on(bg: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    return (255, 255, 255) if _lum(bg) < 140 else (14, 18, 28)
+
+
+def _mix(a: Tuple[int, int, int], b: Tuple[int, int, int], t: float) -> Tuple[int, int, int]:
+    return tuple(int(round(a[i] * (1 - t) + b[i] * t)) for i in range(3))  # type: ignore[return-value]
+
+
+def _deep_accent(accent: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    """Accent strong enough to carry white text."""
+    out = accent
+    while _lum(out) > 105:
+        out = _mix(out, (0, 0, 0), 0.18)
+    return out
+
+
+class _DeckRenderer:
+    """Draws planned slides in one of three layout families."""
+
+    def __init__(self, directive: Dict[str, Any], theme: Dict[str, Any], family: str,
+                 size: Tuple[int, int], output_prefix: str, lab: str,
+                 hero: Optional[Image.Image], hero_credit: str, ai_backdrop: Optional[Image.Image]):
+        self.d0 = directive
+        self.theme = theme
+        self.family = family
+        self.W, self.H = size
+        self.prefix = output_prefix
+        self.lab = lab
+        self.hero = hero
+        self.hero_credit = hero_credit
+        self.X0, self.X1 = CONTENT_X0, CONTENT_X1
+        self.CW = self.X1 - self.X0
+        src = _source_label(directive.get("source_url") or "")
+        self.roundup = str(directive.get("deck_type") or "").strip().lower() == "roundup"
+        self.source_line = "Sources: official lab announcements" if self.roundup else f"Source: {src or lab}"
+        self.accent = theme["accent_rgb"]
+        self.sec = theme["secondary_accent_rgb"]
+        self.dark_bg = _is_dark_rgb(theme["bg_gradient_top"])
+        self.paths: List[str] = []
+        self.logo = get_circular_logo(size=50)
+        if family == "cards":
+            self.base = build_styled_background(self.W, self.H, theme, ai_backdrop=ai_backdrop)
+        elif family == "editorial":
+            self.paper = _mix(theme["bg_gradient_bottom"], (0, 0, 0), 0.25) if self.dark_bg else (250, 249, 245)
+            self.alt = _deep_accent(self.accent)
+        else:  # data
+            if self.dark_bg:
+                self.bg = _mix(theme["bg_gradient_bottom"], (0, 0, 0), 0.3)
+                self.ink, self.muted = (236, 240, 246), (150, 162, 180)
+                self.rule = _mix(self.accent, self.bg, 0.78)
+            else:
+                self.bg = (255, 255, 255)
+                self.ink, self.muted = (15, 23, 42), (90, 104, 126)
+                self.rule = (214, 222, 234)
+
+    # ---- shared helpers ---------------------------------------------------
+    def _save(self, img: Image.Image, n: int) -> None:
+        path = STAGING_DIR / f"{self.prefix}_slide{n}.png"
+        img.convert("RGB").save(path, "PNG")
+        self.paths.append(str(path))
+
+    def _lines(self, d, text: str, max_lines: int, start: int, minimum: int, bold: bool = False,
+               width: Optional[int] = None, mono: bool = False):
+        w = width or self.CW
+        if not mono:
+            return fit_wrapped(d, text, w, max_lines, start, minimum, bold=bold)
+        size = start
+        while True:
+            fnt = _mono_font(size, bold)
+            lines = wrap_text(text, fnt, w, d)
+            if len(lines) <= max_lines or size <= minimum:
+                break
+            size -= 2
+        return fnt, lines[:max_lines], size
+
+    def _block(self, d, x: int, y: int, fnt, lines: List[str], size: int, fill, lh_mult: float = 1.22,
+               shadow=None) -> int:
+        lh = int(round(size * lh_mult))
+        for ln in lines:
+            if shadow is not None:
+                d.text((x + 2, y + 3), ln, fill=shadow, font=fnt)
+            d.text((x, y), ln, fill=fill, font=fnt)
+            y += lh
+        return y
+
+    @staticmethod
+    def _text_w(d, text: str, fnt) -> int:
+        bb = d.textbbox((0, 0), text, font=fnt)
+        return bb[2] - bb[0]
+
+    def _right_text(self, d, text: str, y: int, fnt, fill, right: Optional[int] = None) -> None:
+        r = right if right is not None else self.X1
+        bb = d.textbbox((0, 0), text, font=fnt)
+        d.text((r - (bb[2] - bb[0]) - bb[0], y), text, fill=fill, font=fnt)
+
+    def _cover_kicker(self, s: Dict[str, Any]) -> str:
+        return s.get("kicker") or f"NEW FROM {self.lab.upper()}"
+
+    def _src(self, s: Dict[str, Any]) -> str:
+        return f"Source: {s['source']}" if s.get("source") else self.source_line
+
+    def render(self, slides: List[Dict[str, Any]]) -> List[str]:
+        fam = self.family
+        for s in slides:
+            getattr(self, f"_{fam}_{s['kind']}")(s)
+        return self.paths
+
+    # ---- CTA icon ---------------------------------------------------------
+    def _cta_icon(self, d, cx: int, cy: int, variant: str, color, size: int = 130) -> None:
+        r = size // 2
+        if variant == "send":  # paper plane
+            pts = [(cx - r, cy - r // 6), (cx + r, cy - r), (cx + r // 5, cy + r)]
+            d.polygon(pts, fill=color)
+            d.line([(cx + r, cy - r), (cx - r // 8, cy + r // 5)], fill=_ink_on(color), width=max(3, size // 26))
+        else:  # bookmark
+            w = int(r * 0.78)
+            d.polygon([(cx - w, cy - r), (cx + w, cy - r), (cx + w, cy + r), (cx, cy + r // 3), (cx - w, cy + r)],
+                      fill=color)
+
+    # =====================================================================
+    # Family 1: CARDS (themed gradient + grid, rounded cards)
+    # =====================================================================
+    def _cards_chrome(self, img: Image.Image, d, s: Dict[str, Any], swipe: str = "SWIPE >") -> None:
+        t = self.theme
+        d.rectangle([(0, 0), (self.W // 2, 8)], fill=self.accent)
+        d.rectangle([(self.W // 2, 0), (self.W, 8)], fill=self.sec)
+        draw_card_with_shadow(d, [(self.X0, 48), (self.X0 + 330, 118)], radius=16, fill=t["card_fill"],
+                              outline=t["card_outline"], width=1, shadow=t["card_shadow"])
+        if self.logo:
+            img.paste(self.logo, (self.X0 + 12, 58), mask=self.logo)
+        else:
+            d.ellipse([(self.X0 + 12, 58), (self.X0 + 62, 108)], fill=self.accent)
+        d.text((self.X0 + 76, 58), "ERA OF AI", fill=t["text_rgb"], font=get_font(26, bold=True))
+        d.text((self.X0 + 76, 89), t["badge_label"], fill=self.accent if _is_dark_rgb(t["card_fill"]) else t["tag_text_rgb"],
+               font=get_font(16, bold=True))
+        if s["kind"] != "cover":
+            f = get_font(26, bold=True)
+            label = slide_counter(s["index"], s["total"])
+            w = self._text_w(d, label, f)
+            d.rounded_rectangle([(self.X1 - w - 44, 56), (self.X1, 110)], radius=16, fill=t["card_fill"],
+                                outline=t["card_outline"], width=1)
+            d.text((self.X1 - w - 22, 68), label, fill=t["text_rgb"], font=f)
+        # footer
+        fy0, fy1 = self.H - 96, self.H - 40
+        d.rounded_rectangle([(self.X0, fy0), (self.X1, fy1)], radius=16, fill=t["card_fill"],
+                            outline=t["card_outline"], width=1)
+        ff = get_font(22, bold=True)
+        left = self._src(s) if s["kind"] in ("point", "stat", "hook") else BRAND_HANDLE
+        d.text((self.X0 + 24, fy0 + 16), left, fill=t["muted_text_rgb"] if s["kind"] != "cover" else t["text_rgb"], font=ff)
+        if swipe:
+            self._right_text(d, swipe, fy0 + 16, ff, self.accent if _is_dark_rgb(t["card_fill"]) else t["tag_text_rgb"],
+                             right=self.X1 - 24)
+
+    def _cards_kicker(self, d, x: int, y: int, text: str) -> int:
+        t = self.theme
+        f = get_font(24, bold=True)
+        w = self._text_w(d, text, f)
+        d.rounded_rectangle([(x, y), (x + w + 40, y + 48)], radius=14, fill=t["tag_bg_rgb"], outline=t["tag_text_rgb"], width=1)
+        d.text((x + 20, y + 11), text, fill=t["tag_text_rgb"], font=f)
+        return y + 48
+
+    def _cards_cover(self, s):
+        t = self.theme
+        if self.hero is not None:
+            from src.source_visuals import paste_card
+            img = _hero_background(self.hero, (self.W, self.H), t)
+        else:
+            img = self.base.copy()
+        d = ImageDraw.Draw(img)
+        self._cards_chrome(img, d, s, swipe="SWIPE FOR THE DETAILS >")
+        top, bottom = 150, self.H - 120
+        y = self._cards_kicker(d, self.X0, top, self._cover_kicker(s)[:30]) + 26
+        h_font, h_lines, h_size = self._lines(d, s["text"], 5, 118, 90, bold=True)
+        h_h = int(round(h_size * 1.12)) * len(h_lines)
+        if self.hero is not None:
+            from src.source_visuals import paste_card
+            max_img = (bottom - y) - h_h - 40
+            if max_img >= 260:
+                ib = paste_card(img, self.hero, hero_box(self.hero, self.X0, y, self.X1, 260, max_img),
+                                radius=22, outline=self.accent, outline_w=3)
+                d = ImageDraw.Draw(img)
+                _draw_credit(d, self.hero_credit, ib[2] - 14, ib[3] - 14, size=20)
+                y = ib[3] + 34
+        else:
+            y = y + max(0, ((bottom - y) - h_h) // 2) - 20
+        self._block(d, self.X0, y, h_font, h_lines, h_size, t["title_on_bg_rgb"], lh_mult=1.12,
+                    shadow=t["title_shadow_rgb"])
+        self._save(img, s["index"])
+
+    def _cards_card_text(self, img, d, s, kicker: str, text: str, start: int, minimum: int, bold: bool,
+                         extra: Optional[Tuple[str, str]] = None):
+        t = self.theme
+        top, bottom = 150, self.H - 124
+        inner_w = self.CW - 2 * 52
+        k_end = top + 48
+        avail = bottom - (k_end + 26)
+        f1, l1, s1 = self._lines(d, text, 9, start, minimum, bold=bold, width=inner_w)
+        h1 = int(round(s1 * 1.24)) * len(l1)
+        h2 = 0
+        if extra:
+            f_lab = get_font(24, bold=True)
+            f2, l2, s2 = self._lines(d, extra[1], 6, 44, 40, bold=True, width=inner_w)
+            h2 = 40 + 34 + int(round(s2 * 1.24)) * len(l2)
+        card_h = min(avail, h1 + h2 + 2 * 58)
+        y0 = k_end + 26 + max(0, (avail - card_h) // 2)
+        self._cards_kicker(d, self.X0, y0 - 74, kicker)
+        draw_card_with_shadow(d, [(self.X0, y0), (self.X1, y0 + card_h)], radius=24, fill=t["card_fill"],
+                              outline=t["card_outline"], width=2, shadow=t["card_shadow"])
+        y = y0 + 58
+        d.rounded_rectangle([(self.X0 + 22, y + 4), (self.X0 + 28, y + h1 - 12)], radius=3, fill=self.accent)
+        y = self._block(d, self.X0 + 52, y, f1, l1, s1, t["text_rgb"], lh_mult=1.24)
+        if extra:
+            y += 20
+            d.line([(self.X0 + 52, y), (self.X1 - 52, y)], fill=t["card_outline"], width=2)
+            y += 20
+            d.text((self.X0 + 52, y), extra[0], fill=self.accent if _is_dark_rgb(t["card_fill"]) else t["tag_text_rgb"],
+                   font=f_lab)
+            y += 34
+            self._block(d, self.X0 + 52, y, f2, l2, s2, t["text_rgb"], lh_mult=1.24)
+
+    def _cards_hook(self, s):
+        img = self.base.copy()
+        d = ImageDraw.Draw(img)
+        self._cards_chrome(img, d, s)
+        extra = ("WHAT IT MEANS FOR YOU", s["send"]) if s.get("send") else None
+        self._cards_card_text(img, d, s, s["kicker"], s["text"], 58, 46, True, extra)
+        self._save(img, s["index"])
+
+    def _cards_point(self, s):
+        img = self.base.copy()
+        d = ImageDraw.Draw(img)
+        self._cards_chrome(img, d, s)
+        self._cards_card_text(img, d, s, s["kicker"], s["text"], 60, 42, False)
+        self._save(img, s["index"])
+
+    def _stat_block(self, d, box, metrics, value_rgb, label_rgb, track_rgb, big=190, row=96, label=40,
+                    font_fn=None):
+        from src.stat_cards import draw_stat_card
+        draw_stat_card(d, box, metrics, font_fn=font_fn or (lambda sz, b: get_font(sz, bold=b)),
+                       value_rgb=value_rgb, label_rgb=label_rgb, track_rgb=track_rgb,
+                       bar_rgb=self.accent, bar_alt_rgb=self.sec, big_size=big, row_value_size=row, label_size=label)
+
+    def _cards_stat(self, s):
+        from src.stat_cards import stat_card_height
+        t = self.theme
+        img = self.base.copy()
+        d = ImageDraw.Draw(img)
+        self._cards_chrome(img, d, s)
+        kw = dict(big_size=190, row_value_size=96, label_size=40)
+        top, bottom = 150 + 48 + 26, self.H - 124
+        card_h = min(bottom - top, stat_card_height(s["metrics"], **kw) + 2 * 64 + 60)
+        y0 = top + max(0, ((bottom - top) - card_h) // 2)
+        self._cards_kicker(d, self.X0, y0 - 74, s["kicker"])
+        draw_card_with_shadow(d, [(self.X0, y0), (self.X1, y0 + card_h)], radius=24, fill=t["card_fill"],
+                              outline=t["card_outline"], width=2, shadow=t["card_shadow"])
+        clr = _stat_colors(t, _is_dark_rgb(t["card_fill"]))
+        self._stat_block(d, (self.X0 + 60, y0 + 60, self.X1 - 60, y0 + card_h - 100), s["metrics"],
+                         clr["value_rgb"], clr["label_rgb"], clr["track_rgb"])
+        d.text((self.X0 + 60, y0 + card_h - 74), "As reported in the official announcement",
+               fill=t["muted_text_rgb"], font=get_font(26))
+        self._save(img, s["index"])
+
+    def _cards_cta(self, s):
+        t = self.theme
+        img = self.base.copy()
+        d = ImageDraw.Draw(img)
+        self._cards_chrome(img, d, s, swipe="")
+        f, lines, size = self._lines(d, s["text"], 3, 84, 64, bold=True, width=self.CW - 120)
+        block = int(round(size * 1.15)) * len(lines)
+        card_h = 170 + block + 60 + 150
+        y0 = 150 + max(0, ((self.H - 124 - 150) - card_h) // 2)
+        draw_card_with_shadow(d, [(self.X0, y0), (self.X1, y0 + card_h)], radius=28, fill=t["card_fill"],
+                              outline=self.accent, width=3, shadow=t["card_shadow"])
+        self._cta_icon(d, self.W // 2, y0 + 95, s["variant"], self.accent)
+        y = y0 + 170
+        for ln in lines:
+            w = self._text_w(d, ln, f)
+            d.text(((self.W - w) // 2, y), ln, fill=t["text_rgb"], font=f)
+            y += int(round(size * 1.15))
+        y += 40
+        d.line([(self.X0 + 120, y), (self.X1 - 120, y)], fill=t["card_outline"], width=2)
+        fh = get_font(52, bold=True)
+        w = self._text_w(d, BRAND_HANDLE, fh)
+        d.text(((self.W - w) // 2, y + 28), BRAND_HANDLE, fill=self.accent if _is_dark_rgb(t["card_fill"]) else t["tag_text_rgb"], font=fh)
+        note = "Facts from official sources. AI-generated visuals."
+        fn = get_font(22)
+        w = self._text_w(d, note, fn)
+        d.text(((self.W - w) // 2, y + 98), note, fill=t["muted_text_rgb"], font=fn)
+        self._save(img, s["index"])
+
+    # =====================================================================
+    # Family 2: EDITORIAL (big type on flat colour / full-bleed hero, minimal chrome)
+    # =====================================================================
+    def _ed_colors(self, s) -> Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]:
+        alt = s["kind"] in ("cover", "cta") or (s["kind"] in ("point", "stat") and s["index"] % 2 == 1)
+        bg = self.alt if alt else self.paper
+        ink = _ink_on(bg)
+        hi = (255, 255, 255) if alt else (self.accent if _lum(self.accent) < 150 or _lum(bg) < 100 else self.alt)
+        if not alt and _lum(bg) < 100:
+            hi = self.accent
+        return bg, ink, hi
+
+    def _ed_chrome(self, d, s, ink, hi) -> None:
+        f = get_font(22, bold=True)
+        d.text((self.X0, 62), "ERA OF AI", fill=ink, font=f)
+        d.text((self.X0 + self._text_w(d, "ERA OF AI", f) + 18, 62), self.theme["badge_label"], fill=hi, font=get_font(22))
+        if s["kind"] != "cover":
+            self._right_text(d, slide_counter(s["index"], s["total"]), 62, get_font(22, bold=True), ink)
+        d.line([(self.X0, 104), (self.X1, 104)], fill=ink, width=2)
+        fy = self.H - 92
+        d.line([(self.X0, fy - 18), (self.X1, fy - 18)], fill=_mix(ink, (128, 128, 128), 0.4), width=1)
+        fs = get_font(22)
+        left = self._src(s) if s["kind"] not in ("cover", "cta") else BRAND_HANDLE
+        d.text((self.X0, fy), left, fill=ink, font=fs)
+        if s["kind"] != "cta":
+            self._right_text(d, "SWIPE  →", fy, get_font(22, bold=True), hi)
+
+    def _editorial_cover(self, s):
+        bg, ink, hi = self._ed_colors(s)
+        if self.hero is not None:
+            from src.source_visuals import cover_fit
+            # Full-width hero on the top half, fading into a solid dark field for the type.
+            dark = (6, 8, 14)
+            hero_h = int(self.H * 0.56)
+            top = cover_fit(self.hero, (self.W, hero_h)).convert("RGB")
+            img = Image.new("RGB", (self.W, self.H), dark)
+            grad = np.linspace(0.0, 1.0, hero_h, dtype=np.float32)[:, None, None]
+            alpha = np.clip((grad - 0.55) / 0.45, 0.0, 1.0)
+            arr = np.asarray(top, dtype=np.float32) * (1 - alpha) + np.array(dark, dtype=np.float32) * alpha
+            img.paste(Image.fromarray(arr.astype(np.uint8), "RGB"), (0, 0))
+            ink, hi = (255, 255, 255), (255, 255, 255)
+        else:
+            img = Image.new("RGB", (self.W, self.H), bg)
+        d = ImageDraw.Draw(img)
+        self._ed_chrome(d, s, ink, hi)
+        f, lines, size = self._lines(d, s["text"], 5, 124, 92, bold=True)
+        lh = int(round(size * 1.06))
+        y = (self.H - 160) - lh * len(lines)
+        kf = get_font(26, bold=True)
+        d.rectangle([(self.X0, y - 64), (self.X0 + 90, y - 56)], fill=self.accent if self.hero is not None else ink)
+        d.text((self.X0, y - 44), self._cover_kicker(s)[:34], fill=ink, font=kf)
+        self._block(d, self.X0, y + 4, f, lines, size, ink, lh_mult=1.06)
+        if self.hero is not None and self.hero_credit:
+            _draw_credit(d, self.hero_credit, self.X1, 176, size=20)
+        self._save(img, s["index"])
+
+    def _ed_text(self, s, text: str, start: int, minimum: int, sub: Optional[Tuple[str, str]] = None):
+        bg, ink, hi = self._ed_colors(s)
+        img = Image.new("RGB", (self.W, self.H), bg)
+        d = ImageDraw.Draw(img)
+        self._ed_chrome(d, s, ink, hi)
+        top, bottom = 150, self.H - 140
+        kf = get_font(26, bold=True)
+        f1, l1, s1 = self._lines(d, text, 9, start, minimum, bold=True)
+        h1 = int(round(s1 * 1.16)) * len(l1)
+        h2 = 0
+        if sub:
+            f2, l2, s2 = self._lines(d, sub[1], 6, 46, 40, bold=False)
+            h2 = 56 + 40 + int(round(s2 * 1.24)) * len(l2)
+        total = 70 + h1 + h2
+        y = top + max(0, ((bottom - top) - total) // 2)
+        d.rectangle([(self.X0, y), (self.X0 + 90, y + 8)], fill=hi)
+        d.text((self.X0, y + 24), s.get("kicker", ""), fill=hi, font=kf)
+        y = self._block(d, self.X0, y + 70, f1, l1, s1, ink, lh_mult=1.16)
+        if sub:
+            y += 36
+            d.text((self.X0, y), sub[0], fill=hi, font=kf)
+            y += 44
+            self._block(d, self.X0, y, f2, l2, s2, ink, lh_mult=1.24)
+        return img
+
+    def _editorial_hook(self, s):
+        sub = ("WHAT IT MEANS FOR YOU", s["send"]) if s.get("send") else None
+        self._save(self._ed_text(s, s["text"], 70, 50, sub), s["index"])
+
+    def _editorial_point(self, s):
+        self._save(self._ed_text(s, s["text"], 68, 46), s["index"])
+
+    def _editorial_stat(self, s):
+        bg, ink, hi = self._ed_colors(s)
+        img = Image.new("RGB", (self.W, self.H), bg)
+        d = ImageDraw.Draw(img)
+        self._ed_chrome(d, s, ink, hi)
+        kf = get_font(26, bold=True)
+        d.rectangle([(self.X0, 170), (self.X0 + 90, 178)], fill=hi)
+        d.text((self.X0, 194), s["kicker"], fill=hi, font=kf)
+        track = _mix(bg, ink, 0.22)
+        self._stat_block(d, (self.X0, 270, self.X1, self.H - 210), s["metrics"], ink, _mix(ink, bg, 0.2), track,
+                         big=230, row=120, label=42)
+        d.text((self.X0, self.H - 170), "As reported in the official announcement", fill=_mix(ink, bg, 0.3),
+               font=get_font(24))
+        self._save(img, s["index"])
+
+    def _editorial_cta(self, s):
+        bg, ink, hi = self._ed_colors(s)
+        img = Image.new("RGB", (self.W, self.H), bg)
+        d = ImageDraw.Draw(img)
+        self._ed_chrome(d, s, ink, hi)
+        f, lines, size = self._lines(d, s["text"], 4, 104, 80, bold=True)
+        lh = int(round(size * 1.08))
+        y = (self.H - lh * len(lines)) // 2 - 40
+        self._cta_icon(d, self.X0 + 60, y - 120, s["variant"], ink, size=110)
+        y = self._block(d, self.X0, y, f, lines, size, ink, lh_mult=1.08)
+        d.text((self.X0, y + 40), BRAND_HANDLE, fill=ink, font=get_font(46, bold=True))
+        d.text((self.X0, y + 106), "Facts from official sources. AI-generated visuals.", fill=_mix(ink, bg, 0.3),
+               font=get_font(22))
+        self._save(img, s["index"])
+
+    # =====================================================================
+    # Family 3: DATA (stat-forward, numbered rows / table look, mono labels)
+    # =====================================================================
+    def _data_base(self, band: bool = True) -> Image.Image:
+        img = Image.new("RGB", (self.W, self.H), self.bg)
+        d = ImageDraw.Draw(img)
+        # theme-coloured spine + header band: the data family's signature structure
+        d.rectangle([(0, 0), (14, self.H)], fill=self.accent)
+        d.rectangle([(self.W - 14, 0), (self.W, self.H)], fill=self.sec)
+        if band:
+            d.rectangle([(15, 112), (self.W - 15, 250)], fill=_mix(self.bg, self.accent, 0.14))
+        for gx in range(GRID_SAFE_X0, GRID_SAFE_X1 + 1, 46):
+            d.line([(gx, 0), (gx, self.H)], fill=_mix(self.bg, self.rule, 0.35), width=1)
+        return img
+
+    def _data_chrome(self, d, s) -> None:
+        fm = _mono_font(22, True)
+        d.rectangle([(self.X0, 56), (self.X0 + 16, 72)], fill=self.accent)
+        d.text((self.X0 + 28, 52), "ERA OF AI // " + self.theme["badge_label"], fill=self.ink, font=fm)
+        d.line([(self.X0, 98), (self.X1, 98)], fill=self.rule, width=2)
+        fy = self.H - 86
+        d.line([(self.X0, fy - 20), (self.X1, fy - 20)], fill=self.rule, width=2)
+        left = self._src(s) if s["kind"] not in ("cover", "cta") else BRAND_HANDLE
+        d.text((self.X0, fy), left, fill=self.muted, font=_mono_font(22))
+        if s["kind"] != "cta":
+            self._right_text(d, "SWIPE >>", fy, fm, self.accent)
+
+    def _data_index(self, d, s, y: int) -> int:
+        """Big '03/08' index + kicker on one row; returns y below the row rule."""
+        fi = _mono_font(76, True)
+        label = slide_counter(s["index"], s["total"])
+        d.text((self.X0, y), label, fill=self.accent, font=fi)
+        w = self._text_w(d, label, fi)
+        kf = _mono_font(26, True)
+        self._right_text(d, s.get("kicker", ""), y + 30, kf, self.muted)
+        _ = w
+        y += 104
+        d.line([(self.X0, y), (self.X1, y)], fill=self.accent, width=3)
+        return y + 34
+
+    def _data_rows(self, d, y: int, bottom: int, text: str, start: int, minimum: int, bold: bool = False) -> int:
+        """One row per sentence/clause, '>' markers and table rules between rows."""
+        import re as _re
+        parts = [p.strip() for p in _re.split(r"(?<=[.!?;])\s+", text) if p.strip()] or [text]
+        if len(parts) > 4:
+            parts = parts[:3] + [" ".join(parts[3:])]
+        indent = 52
+        size = start
+        while True:
+            fnt = get_font(size, bold=bold)
+            wrapped = [wrap_text(p, fnt, self.CW - indent, d) for p in parts]
+            lh = int(round(size * 1.24))
+            need = sum(lh * len(w) for w in wrapped) + (len(parts) - 1) * 44
+            if need <= bottom - y or size <= minimum:
+                break
+            size -= 2
+        lh = int(round(size * 1.24))
+        y = y + max(0, ((bottom - y) - need) // 2)
+        for i, lines in enumerate(wrapped):
+            d.text((self.X0, y + 2), ">", fill=self.accent, font=_mono_font(size, True))
+            for ln in lines:
+                if y + lh > bottom + 8:
+                    break
+                d.text((self.X0 + indent, y), ln, fill=self.ink, font=fnt)
+                y += lh
+            if i < len(wrapped) - 1:
+                y += 20
+                d.line([(self.X0, y), (self.X1, y)], fill=self.rule, width=1)
+                y += 24
+        return y
+
+    def _data_cover(self, s):
+        from src.stat_cards import extract_metrics
+        img = self._data_base(band=False)
+        d = ImageDraw.Draw(img)
+        self._data_chrome(d, s)
+        y = 132
+        if self.hero is not None:
+            from src.source_visuals import paste_card
+            ib = paste_card(img, self.hero, (self.X0, y, self.X1, y + 300), radius=8, outline=self.rule, outline_w=2)
+            d = ImageDraw.Draw(img)
+            _draw_credit(d, self.hero_credit, ib[2] - 12, ib[3] - 12, size=18)
+            y = ib[3] + 30
+        bottom = self.H - 126
+        metrics = [] if self.roundup else extract_metrics(self.d0.get("proof_text") or "")
+        fv = get_font(150, bold=True)
+        strip_h = 60 + 190 if metrics else 0
+        avail = bottom - y - 50 - strip_h
+        f, lines, size = self._lines(d, s["text"], 5, 120, 90, bold=True)
+        lh = int(round(size * 1.08))
+        if lh * len(lines) > avail:
+            f, lines, size = self._lines(d, s["text"], max(2, avail // int(90 * 1.08)), 96, 90, bold=True)
+            lh = int(round(size * 1.08))
+        group = 50 + lh * len(lines) + strip_h
+        y = y + max(0, (bottom - y - group) // 2)
+        d.text((self.X0, y), self._cover_kicker(s)[:34], fill=self.accent, font=_mono_font(26, True))
+        y = self._block(d, self.X0, y + 50, f, lines, size, self.ink, lh_mult=1.08)
+        if metrics:
+            m = metrics[0]
+            sy = y + 40
+            d.line([(self.X0, sy), (self.X1, sy)], fill=self.accent, width=3)
+            vb = d.textbbox((0, 0), m.value, font=fv)
+            d.text((self.X0 - vb[0], sy + 40 - vb[1]), m.value, fill=self.accent, font=fv)
+            vw, vh = vb[2] - vb[0], vb[3] - vb[1]
+            if m.label:
+                fl = get_font(38, bold=True)
+                lab_lines = wrap_text(m.label, fl, self.CW - vw - 40, d)[:2]
+                ly = sy + 40 + (vh - 48 * len(lab_lines)) // 2
+                for ln in lab_lines:
+                    d.text((self.X0 + vw + 40, ly), ln, fill=self.ink, font=fl)
+                    ly += 48
+        self._save(img, s["index"])
+
+    def _data_hook(self, s):
+        img = self._data_base()
+        d = ImageDraw.Draw(img)
+        self._data_chrome(d, s)
+        y = self._data_index(d, s, 128)
+        bottom = self.H - 130
+        f1, l1, s1 = self._lines(d, s["text"], 6, 60, 46, bold=True)
+        y = self._block(d, self.X0, y, f1, l1, s1, self.ink, lh_mult=1.18)
+        if s.get("send"):
+            y += 30
+            d.line([(self.X0, y), (self.X1, y)], fill=self.rule, width=1)
+            y += 28
+            d.text((self.X0, y), "WHAT IT MEANS FOR YOU", fill=self.accent, font=_mono_font(26, True))
+            y += 50
+            f2, l2, s2 = self._lines(d, s["send"], max(1, (bottom - y) // 52), 46, 40, bold=False)
+            self._block(d, self.X0, y, f2, l2, s2, self.ink, lh_mult=1.24)
+        self._save(img, s["index"])
+
+    def _data_point(self, s):
+        img = self._data_base()
+        d = ImageDraw.Draw(img)
+        self._data_chrome(d, s)
+        y = self._data_index(d, s, 128)
+        self._data_rows(d, y, self.H - 140, s["text"], 60, 42)
+        self._save(img, s["index"])
+
+    def _data_stat(self, s):
+        img = self._data_base()
+        d = ImageDraw.Draw(img)
+        self._data_chrome(d, s)
+        y = self._data_index(d, s, 128)
+        self._stat_block(d, (self.X0, y + 10, self.X1, self.H - 200), s["metrics"], self.accent, self.ink, self.rule,
+                         big=220, row=116, label=42)
+        d.text((self.X0, self.H - 170), "As reported in the official announcement", fill=self.muted,
+               font=_mono_font(22))
+        self._save(img, s["index"])
+
+    def _data_cta(self, s):
+        img = self._data_base()
+        d = ImageDraw.Draw(img)
+        self._data_chrome(d, s)
+        y = self._data_index(d, s, 128)
+        f, lines, size = self._lines(d, s["text"], 4, 96, 76, bold=True)
+        lh = int(round(size * 1.1))
+        block = lh * len(lines)
+        y = y + max(0, ((self.H - 300) - y - block - 160) // 2)
+        self._cta_icon(d, self.X0 + 55, y + 55, s["variant"], self.accent, size=110)
+        y += 150
+        y = self._block(d, self.X0, y, f, lines, size, self.ink, lh_mult=1.1)
+        y += 26
+        d.line([(self.X0, y), (self.X1, y)], fill=self.rule, width=1)
+        d.text((self.X0, y + 28), BRAND_HANDLE, fill=self.accent, font=_mono_font(44, True))
+        d.text((self.X0, y + 92), "Facts from official sources. AI-generated visuals.", fill=self.muted,
+               font=_mono_font(20))
+        self._save(img, s["index"])
+
+
 def generate_carousel_deck(
     directive: Dict[str, Any],
     output_prefix: str = "poster_deck",
     style: Optional[str] = None,
 ) -> List[str]:
     """
-    Generate 7 high-impact, beautifully designed poster pages (1080x1080) themed via `STYLE_THEMES`.
-    Zero voice waves; zero fabricated poll percentages; pure executive AI technical poster presentation.
+    Render a variable-length Instagram carousel (default 1080x1350, 4:5) following the
+    format spec: cover (6-10 word headline, >=90 px, swipe cue), a standalone slide 2
+    (hook + "what it means for you"), one grounded idea per body slide with "03/08"
+    numbering and a source line, an optional grounded stat slide, and one CTA.
+    `deck_type` sets the length (breaking 4 / explainer 8 / roundup 10, never padded);
+    `layout_family` picks cards / editorial / data. All text stays inside x 34..1046.
     """
-    width, height = 1080, 1080
     resolved_style = (style or directive.get("style") or "keynote").strip().lower()
     theme = get_style_theme(resolved_style)
-    dark_card = _is_dark_rgb(theme["card_fill"])
+    width, height = carousel_size()
+    plan = plan_carousel(directive)
 
-    card_fill = theme["card_fill"]
-    card_sub = theme["card_sub_fill"]
-    card_outline = theme["card_outline"]
-    card_shadow = theme["card_shadow"]
-    accent = theme["accent_rgb"]
-    sec_accent = theme["secondary_accent_rgb"]
-    text_primary = theme["text_rgb"]
-    text_muted = theme["muted_text_rgb"]
-    tag_bg_default = theme["tag_bg_rgb"]
-    tag_fg_default = theme["tag_text_rgb"]
-
-    # High-contrast semantic colors adapted to dark vs light cards
-    sem_danger_fg = (248, 113, 113) if dark_card else (185, 28, 28)
-    sem_danger_bg = card_sub if dark_card else (254, 242, 242)
-    sem_danger_out = (248, 113, 113) if dark_card else (252, 165, 165)
-
-    sem_ok_fg = (52, 211, 153) if dark_card else (5, 150, 105)
-    sem_ok_bg = card_sub if dark_card else (236, 253, 245)
-    sem_ok_out = (52, 211, 153) if dark_card else (52, 211, 153)
-
-    sem_info_fg = accent if dark_card else (2, 132, 199)
-    sem_info_bg = card_sub if dark_card else (224, 242, 254)
-
-    headline = directive.get("title") or "Frontier AI Breakthrough"
-    hook = directive.get("hook_narration") or headline
-    body = directive.get("body_narration") or ""
-    cta = directive.get("call_to_action") or "What do you think? Drop your perspective below!"
-
-    slide_paths = []
-    logo_icon = get_circular_logo(size=52)
-
-    # Fetch photorealistic FLUX.1 generative AI visual for this technical story (skipped during pytest)
+    headline = directive.get("title") or "AI update"
     ai_backdrop = None
-    if "PYTEST_CURRENT_TEST" not in os.environ:
+    if plan["family"] == "cards" and "PYTEST_CURRENT_TEST" not in os.environ:
         try:
             from src.pollinations_client import generate_visual_for_story
+            from src.source_visuals import cover_fit
             from PIL import ImageEnhance
             visual_path = generate_visual_for_story(headline, aspect_ratio="1:1")
             if visual_path and visual_path.exists():
-                raw_ai = Image.open(visual_path).convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+                raw_ai = cover_fit(Image.open(visual_path).convert("RGB"), (width, height))
                 ai_backdrop = ImageEnhance.Brightness(raw_ai).enhance(0.45)
         except Exception:
             pass
 
-    base_wallpaper = build_styled_background(width, height, theme, ai_backdrop=ai_backdrop)
-
-    persona = detect_persona(headline + " " + hook + " " + body)  # lab theme only, never a person
-    persona_accent = accent if dark_card else persona["accent_color"]
-    points = _grounded_points(directive)
-    source_url = directive.get("source_url") or ""
-
-    def draw_common_header(d: ImageDraw.ImageDraw, img: Image.Image, page_num: int, tag_text: str, tag_clr: tuple, tag_bg: tuple):
-        # Top dual-accent line
-        d.rectangle([(0, 0), (width // 2, 8)], fill=accent)
-        d.rectangle([(width // 2, 0), (width, 8)], fill=sec_accent)
-
-        # Brand Card
-        brand_card = [(60, 50), (360, 120)]
-        draw_card_with_shadow(d, brand_card, radius=16, fill=card_fill, outline=card_outline, width=1, shadow=card_shadow)
-        if logo_icon:
-            img.paste(logo_icon, (75, 58), mask=logo_icon)
-            bx = 140
-        else:
-            d.ellipse([(75, 60), (125, 110)], fill=accent)
-            bx = 140
-        d.text((bx, 62), "ERA OF AI", fill=text_primary, font=get_font(26, bold=True))
-        d.text((bx, 91), theme["badge_label"], fill=accent, font=get_font(15, bold=True))
-
-        # Lab source chip (which lab the news is about; no people)
-        persona_card = [(380, 50), (780, 120)]
-        draw_card_with_shadow(d, persona_card, radius=16, fill=card_fill, outline=persona_accent, width=1, shadow=card_shadow)
-        d.text((400, 62), f"NEWS: {persona['lab'].upper()}"[:24], fill=text_primary, font=get_font(22, bold=True))
-        d.text((400, 91), "AI NEWS DESK", fill=persona_accent, font=get_font(15, bold=True))
-
-        # Page Counter Pill
-        d.rounded_rectangle([(width - 240, 58), (width - 60, 112)], radius=16, fill=card_fill, outline=card_outline, width=1)
-        d.text((width - 215, 72), f"POSTER 0{page_num} / 07", fill=text_primary, font=get_font(18, bold=True))
-
-        # Category Pill
-        d.rounded_rectangle([(60, 150), (450, 198)], radius=14, fill=tag_bg, outline=tag_clr, width=1)
-        d.text((80, 162), tag_text, fill=tag_clr, font=get_font(18, bold=True))
-
-    def draw_common_footer(d: ImageDraw.ImageDraw, swipe_hint: str):
-        footer_y = height - 58
-        pill_box = [(50, height - 76), (width - 50, height - 22)]
-        d.rounded_rectangle(
-            [(pill_box[0][0] + 3, pill_box[0][1] + 4), (pill_box[1][0] + 3, pill_box[1][1] + 4)],
-            radius=16,
-            fill=card_shadow,
-        )
-        d.rounded_rectangle(pill_box, radius=16, fill=card_fill, outline=card_outline, width=1)
-        d.text((80, footer_y - 8), "@Eraof_Ai  •  t.me/Eraof_Ai", fill=text_primary, font=get_font(20, bold=True))
-        d.text((width - 340, footer_y - 8), swipe_hint, fill=accent, font=get_font(20, bold=True))
-
+    persona = detect_persona(headline + " " + (directive.get("hook_narration") or "") + " "
+                             + (directive.get("body_narration") or ""))  # lab theme only, never a person
     hero, hero_credit = _source_hero(directive)
-    stat_clr = _stat_colors(theme, dark_card)
-
-    def _save(img: Image.Image, n: int) -> None:
-        path = STAGING_DIR / f"{output_prefix}_slide{n}.png"
-        img.save(path, "PNG")
-        slide_paths.append(str(path))
-
-    def _card(d: ImageDraw.ImageDraw, top: int, bottom: int, outline=None) -> Tuple[int, int, int, int]:
-        draw_card_with_shadow(d, [(60, top), (width - 60, bottom)], radius=24, fill=card_fill,
-                              outline=outline or card_outline, width=2, shadow=card_shadow)
-        return 60, top, width - 60, bottom
-
-    # Content region between the category pill and the footer.
-    REGION_TOP, REGION_BOTTOM = 222, height - 100
-    CARD_PAD_Y = 64
-
-    def _heading_layout(d: ImageDraw.ImageDraw, text: str, max_lines: int, start: int, minimum: int):
-        fnt, lines, size = fit_wrapped(d, text, width - 120, max_lines, start, minimum, bold=True)
-        return fnt, lines, size, _line_height(size) * len(lines)
-
-    def _draw_heading_lines(d: ImageDraw.ImageDraw, fnt, lines: List[str], size: int, y: int) -> int:
-        for line in lines:
-            d.text((62, y + 2), line, fill=theme["title_shadow_rgb"], font=fnt)
-            d.text((60, y), line, fill=theme["title_on_bg_rgb"], font=fnt)
-            y += _line_height(size)
-        return y
-
-    def text_slide(n: int, tag: str, tag_fg: tuple, tag_bg: tuple, title_text: str, text: str,
-                   hint: str, big: bool = False) -> None:
-        """Heading (46-56px) + content-fit card with body (38-42px, <=25 words), centred as a group."""
-        img = base_wallpaper.copy()
-        d = ImageDraw.Draw(img)
-        draw_common_header(d, img, n, tag, tag_fg, tag_bg)
-        h_font, h_lines, h_size, h_h = _heading_layout(d, title_text, 3 if big else 2,
-                                                       56 if big else 52, 44 if big else 46)
-        body_txt = limit_words(text, 25)
-        card_w = width - 120
-        avail_card = (REGION_BOTTOM - REGION_TOP) - h_h - 26
-        max_lines = max(1, (avail_card - 2 * CARD_PAD_Y) // _line_height(40 if big else 38))
-        b_font, b_lines, b_size = fit_wrapped(d, body_txt, card_w - 64 - 48, max_lines,
-                                              46 if big else 42, 40 if big else 38, bold=big)
-        lh = _line_height(b_size)
-        block_h = lh * len(b_lines)
-        card_h = min(avail_card, max(240, block_h + 2 * CARD_PAD_Y))
-        group_h = h_h + 26 + card_h
-        y = REGION_TOP + max(0, ((REGION_BOTTOM - REGION_TOP) - group_h) // 2)
-        y = _draw_heading_lines(d, h_font, h_lines, h_size, y)
-        x0, y0, x1, y1 = _card(d, y + 26, y + 26 + card_h)
-        ty = y0 + (card_h - block_h) // 2
-        d.rounded_rectangle([(x0 + 34, ty + 4), (x0 + 40, ty + block_h - 10)], radius=3, fill=accent)
-        for line in b_lines:
-            d.text((x0 + 64, ty), line, fill=text_primary, font=b_font)
-            ty += lh
-        draw_common_footer(d, hint)
-        _save(img, n)
-
-    def hero_slide(n: int, tag: str, tag_fg: tuple, tag_bg: tuple, title_text: str, hint: str) -> None:
-        """Slide 1 with the official announcement image: blurred backdrop + sharp inset card."""
-        from src.source_visuals import paste_card
-        img = _hero_background(hero, (width, height), theme)
-        d = ImageDraw.Draw(img)
-        if theme["hud_accent_style"] == "broadcast_ticker":
-            d.rectangle([(0, height - 10), (width, height)], fill=sec_accent)
-        draw_common_header(d, img, n, tag, tag_fg, tag_bg)
-        h_font, h_lines, h_size, h_h = _heading_layout(d, title_text, 2, 52, 40)
-        max_img_h = (REGION_BOTTOM - 218) - h_h - 30
-        ib = paste_card(img, hero, hero_box(hero, 60, 218, width - 60, 380, max_img_h),
-                        radius=22, outline=accent, outline_w=3)
-        d = ImageDraw.Draw(img)
-        _draw_credit(d, hero_credit, ib[2] - 14, ib[3] - 14, size=19)
-        _draw_heading_lines(d, h_font, h_lines, h_size, ib[3] + 30)
-        draw_common_footer(d, hint)
-        _save(img, n)
-
-    lab = persona["lab"]
-    tag1 = f"// NEW FROM {lab.upper()}"[:26]
-    if hero is not None:
-        hero_slide(1, tag1, tag_fg_default, tag_bg_default, headline, "SWIPE FOR DETAILS >")
-    else:
-        text_slide(1, tag1, tag_fg_default, tag_bg_default, headline, hook,
-                   "SWIPE FOR DETAILS >", big=True)
-    text_slide(2, "// WHAT'S NEW", sem_info_fg, sem_info_bg, "What Was Announced", points["mechanism"], "SWIPE >")
-    how_text = _body_sentences_beyond(body, points["mechanism"]) or body or points["mechanism"]
-    text_slide(3, "// HOW IT WORKS", tag_fg_default, tag_bg_default, "How It Works", how_text, "SWIPE >")
-
-    # Slide 4: stat card from grounded numbers in proof_text only; text slide otherwise.
-    from src.stat_cards import extract_metrics, draw_stat_card, stat_card_height
-    metrics = extract_metrics(directive.get("proof_text") or "")
-    if metrics:
-        img4 = base_wallpaper.copy()
-        d4 = ImageDraw.Draw(img4)
-        draw_common_header(d4, img4, 4, "// BY THE NUMBERS", sem_ok_fg, sem_ok_bg)
-        h_font, h_lines, h_size, h_h = _heading_layout(d4, "By The Numbers", 1, 52, 46)
-        stat_kw = dict(big_size=190, row_value_size=92, label_size=38)
-        stat_h = stat_card_height(metrics, **stat_kw)
-        card_h = min((REGION_BOTTOM - REGION_TOP) - h_h - 26, stat_h + 2 * 60 + 44)
-        group_h = h_h + 26 + card_h
-        y = REGION_TOP + max(0, ((REGION_BOTTOM - REGION_TOP) - group_h) // 2)
-        y = _draw_heading_lines(d4, h_font, h_lines, h_size, y)
-        x0, y0, x1, y1 = _card(d4, y + 26, y + 26 + card_h)
-        draw_stat_card(
-            d4, (x0 + 70, y0 + 56, x1 - 70, y1 - 44 - 50), metrics,
-            font_fn=lambda sz, b: get_font(sz, bold=b), **stat_kw, **stat_clr,
-        )
-        d4.text((x0 + 70, y1 - 62), "As reported in the official announcement", fill=text_muted, font=get_font(24))
-        draw_common_footer(d4, "SWIPE >")
-        _save(img4, 4)
-    else:
-        text_slide(4, "// BY THE NUMBERS", sem_ok_fg, sem_ok_bg, "By The Numbers", points["proof"], "SWIPE >")
-    text_slide(5, "// WHY IT MATTERS", sem_info_fg, sem_info_bg, "Why It Matters", points["implication"], "SWIPE >")
-    src_label = _source_label(source_url)
-    text_slide(6, "// THE SOURCE", tag_fg_default, tag_bg_default, "Read The Original",
-               f"Official source: {lab}. " + (f"Full announcement at {src_label}." if src_label else "")
-               + " Every fact here comes from it.", "SWIPE >")
-
-    # Slide 7: question + neutral, un-voted poll (no fabricated percentages)
-    img7 = base_wallpaper.copy()
-    d7 = ImageDraw.Draw(img7)
-    draw_common_header(d7, img7, 7, "// YOUR TAKE", sem_danger_fg, sem_danger_bg)
-    question7 = cta.split("[A]")[0].strip() or "What do you think?"
-    q_font, q_lines, q_size = fit_wrapped(d7, limit_words(question7, 25), width - 230, 4, 52, 42, bold=True)
-    q_lh = _line_height(q_size)
-    q_card_h = q_lh * len(q_lines) + 2 * 56
-    opt_h, opt_gap = 104, 22
-    note_h = 60
-    group_h = q_card_h + 36 + 2 * opt_h + opt_gap + note_h
-    yq = REGION_TOP + max(0, ((REGION_BOTTOM - REGION_TOP) - group_h) // 2)
-    draw_card_with_shadow(d7, [(60, yq), (width - 60, yq + q_card_h)], radius=24, fill=card_fill,
-                          outline=accent, width=2, shadow=card_shadow)
-    yc = yq + 56
-    for line in q_lines:
-        d7.text((100, yc), line, fill=text_primary, font=q_font)
-        yc += q_lh
-    opt_a, opt_b = _poll_options(cta)
-    y_opt = yq + q_card_h + 36
-    for i, opt in enumerate((opt_a, opt_b)):
-        y0 = y_opt + i * (opt_h + opt_gap)
-        d7.rounded_rectangle([(80, y0), (width - 80, y0 + opt_h)], radius=16, fill=card_sub if dark_card else card_fill,
-                             outline=accent if i == 0 else sec_accent, width=3)
-        d7.text((115, y0 + 30), f"[{'AB'[i]}]  {opt}", fill=text_primary, font=get_font(40, bold=True))
-    d7.text((82, y_opt + 2 * opt_h + opt_gap + 22), "Comment A or B. Follow @Eraof_Ai for daily AI news.",
-            fill=theme["title_on_bg_rgb"], font=get_font(28))
-    draw_common_footer(d7, "JOIN THE DISCUSSION >")
-    path7 = STAGING_DIR / f"{output_prefix}_slide7.png"
-    img7.save(path7, "PNG")
-    slide_paths.append(str(path7))
-
-    return slide_paths
+    renderer = _DeckRenderer(directive, theme, plan["family"], (width, height), output_prefix,
+                             persona["lab"], hero, hero_credit, ai_backdrop)
+    return renderer.render(plan["slides"])
 
 
 def generate_story_slides(
@@ -894,6 +1465,268 @@ def generate_story_slides(
     return slide_paths
 
 
+
+
+# ---------------------------------------------------------------------------
+# Daily Story brief (5-8 frames): strongest story first, no logo intro card
+# ---------------------------------------------------------------------------
+BRIEF_SAFE_X0, BRIEF_SAFE_X1 = 60, 1020
+BRIEF_SAFE_Y0, BRIEF_SAFE_Y1 = 250, 1580
+BRIEF_MAX_ITEMS = 4
+BRIEF_SUMMARY_MAX_WORDS = 25
+
+
+def story_summary(text: str) -> str:
+    """Story-frame summary: <= 25 words, cut at a sentence (or clause/word) boundary."""
+    return limit_words(text, BRIEF_SUMMARY_MAX_WORDS)
+
+
+def _brief_poll(poll: Optional[Dict[str, Any]]) -> Optional[Tuple[str, str, str]]:
+    if not poll:
+        return None
+    q = " ".join(str(poll.get("question") or "").split())
+    opts = poll.get("options")
+    if isinstance(opts, (list, tuple)) and len(opts) >= 2:
+        a, b = str(opts[0]), str(opts[1])
+    else:
+        a, b = str(poll.get("a") or poll.get("A") or ""), str(poll.get("b") or poll.get("B") or "")
+        if not (a and b):
+            a, b = _poll_options(q)
+            q = q.split("[A]")[0].strip()
+    if not q:
+        return None
+    return q, " ".join(a.split())[:40], " ".join(b.split())[:40]
+
+
+def _brief_item_hero(item: Dict[str, Any]) -> Tuple[Optional[Image.Image], str]:
+    """Local hero file when given; otherwise the official-source image (lab domains only)."""
+    for key in ("hero_path", "hero_url"):
+        p = str(item.get(key) or "")
+        if p and not p.startswith("http") and Path(p).exists():
+            try:
+                from src.source_visuals import visual_credit
+                return Image.open(p).convert("RGB"), visual_credit(item.get("source_url") or "")
+            except Exception:
+                pass
+    return _source_hero({"source_url": item.get("source_url") or ""})
+
+
+def generate_daily_story_brief(
+    items: List[Dict[str, Any]],
+    poll: Optional[Dict[str, Any]],
+    reel_teaser: Optional[Dict[str, Any]],
+    cta: str,
+    output_prefix: str = "story_brief",
+    style: Optional[str] = None,
+) -> List[str]:
+    """
+    Daily IG Story brief, 1080x1920, all text inside y 250..1580 and x 60..1020:
+    F1 the strongest story straight away (no logo/intro card), F2..F4 one story each
+    (summary <= 25 words), then an optional native-poll frame (no percentages), an
+    optional "Today's Reel" teaser and a reply/DM prompt. 3-7 frames depending on inputs.
+    """
+    stories = [it for it in (items or []) if str((it or {}).get("title") or "").strip()][:BRIEF_MAX_ITEMS]
+    poll_parts = _brief_poll(poll)
+    teaser = reel_teaser if reel_teaser and str(reel_teaser.get("title") or "").strip() else None
+    total = len(stories) + (1 if poll_parts else 0) + (1 if teaser else 0) + 1
+    if not stories or total < 3:
+        raise ValueError("daily story brief needs at least one story and 3 frames in total")
+
+    W, H = 1080, 1920
+    X0, X1 = BRIEF_SAFE_X0 + 10, BRIEF_SAFE_X1 - 10  # 70..1010
+    CW = X1 - X0
+    theme = get_style_theme((style or "keynote").strip().lower())
+    dark_card = _is_dark_rgb(theme["card_fill"])
+    accent = theme["accent_rgb"]
+    card_fill, card_outline, card_shadow = theme["card_fill"], theme["card_outline"], theme["card_shadow"]
+    text_rgb, muted = theme["text_rgb"], theme["muted_text_rgb"]
+    on_bg = theme["title_on_bg_rgb"]
+    tag_fg = accent if dark_card else theme["tag_text_rgb"]
+    base = build_styled_background(W, H, theme)
+    paths: List[str] = []
+
+    def save(img: Image.Image) -> None:
+        path = STAGING_DIR / f"{output_prefix}_frame{len(paths) + 1}.png"
+        img.convert("RGB").save(path, "PNG")
+        paths.append(str(path))
+
+    def top_row(d: ImageDraw.ImageDraw, label: str, idx: int) -> None:
+        f = get_font(28, bold=True)
+        d.text((X0, BRIEF_SAFE_Y0 + 6), label, fill=on_bg, font=f)
+        cnt = f"{idx}/{total}"
+        fc = get_font(26, bold=True)
+        bb = d.textbbox((0, 0), cnt, font=fc)
+        w = bb[2] - bb[0]
+        d.rounded_rectangle([(X1 - w - 36, BRIEF_SAFE_Y0), (X1, BRIEF_SAFE_Y0 + 50)], radius=14, fill=card_fill,
+                            outline=card_outline, width=1)
+        d.text((X1 - w - 18, BRIEF_SAFE_Y0 + 10), cnt, fill=text_rgb, font=fc)
+        d.rectangle([(X0, BRIEF_SAFE_Y0 + 64), (X1, BRIEF_SAFE_Y0 + 68)], fill=accent)
+
+    def pill(d: ImageDraw.ImageDraw, x: int, y: int, text: str) -> int:
+        f = get_font(24, bold=True)
+        bb = d.textbbox((0, 0), text, font=f)
+        d.rounded_rectangle([(x, y), (x + bb[2] - bb[0] + 40, y + 48)], radius=12, fill=theme["tag_bg_rgb"],
+                            outline=theme["tag_text_rgb"], width=1)
+        d.text((x + 20, y + 11), text, fill=theme["tag_text_rgb"], font=f)
+        return y + 48
+
+    # ---- story frames ----------------------------------------------------
+    for i, it in enumerate(stories):
+        idx = len(paths) + 1
+        title = " ".join(str(it.get("title") or "").split())
+        summary = story_summary(str(it.get("summary") or ""))
+        lab = " ".join(str(it.get("lab") or "").split()) or detect_persona(title, summary)["lab"]
+        src = _source_label(it.get("source_url") or "") or lab
+        hero, credit = _brief_item_hero(it)
+        img = _hero_background(hero, (W, H), theme) if hero is not None else base.copy()
+        d = ImageDraw.Draw(img)
+        top_row(d, "TOP STORY TODAY" if i == 0 else "ALSO TODAY IN AI", idx)
+        region_top, region_bottom = BRIEF_SAFE_Y0 + 100, BRIEF_SAFE_Y1 - 70
+        # Card content sizes
+        f_t, t_lines, t_size = fit_wrapped(d, title, CW - 100, 4, 84 if i == 0 else 72, 54, bold=True)
+        t_h = int(round(t_size * 1.14)) * len(t_lines)
+        s_h = 0
+        if summary:
+            f_s, s_lines, s_size = fit_wrapped(d, summary, CW - 100, 6, 44, 38)
+            s_h = 36 + int(round(s_size * 1.28)) * len(s_lines)
+        card_h = 48 + 30 + t_h + s_h + 2 * 50
+        y = region_top
+        if hero is not None:
+            from src.source_visuals import paste_card
+            max_img = (region_bottom - y) - card_h - 36
+            if max_img >= 300:
+                ib = paste_card(img, hero, hero_box(hero, X0, y, X1, 300, min(560, max_img)), radius=24,
+                                outline=accent, outline_w=3)
+                d = ImageDraw.Draw(img)
+                _draw_credit(d, credit, ib[2] - 14, ib[3] - 14, size=22)
+                y = ib[3] + 36
+        else:
+            y = region_top + max(0, ((region_bottom - region_top) - card_h) // 2)
+        card_h = min(card_h, region_bottom - y)
+        draw_card_with_shadow(d, [(X0, y), (X1, y + card_h)], radius=26, fill=card_fill, outline=card_outline,
+                              width=2, shadow=card_shadow)
+        yy = pill(d, X0 + 50, y + 50, lab.upper()[:28]) + 30
+        for ln in t_lines:
+            d.text((X0 + 50, yy), ln, fill=text_rgb, font=f_t)
+            yy += int(round(t_size * 1.14))
+        if summary:
+            yy += 16
+            d.rectangle([(X0 + 50, yy), (X0 + 170, yy + 5)], fill=accent)
+            yy += 20
+            for ln in s_lines:
+                d.text((X0 + 50, yy), ln, fill=muted, font=f_s)
+                yy += int(round(s_size * 1.28))
+        d.text((X0, BRIEF_SAFE_Y1 - 44), f"Source: {src}", fill=on_bg, font=get_font(26, bold=True))
+        tap = "TAP FOR MORE >"
+        ft = get_font(26, bold=True)
+        bb = d.textbbox((0, 0), tap, font=ft)
+        d.text((X1 - (bb[2] - bb[0]), BRIEF_SAFE_Y1 - 44), tap, fill=accent if _is_dark_rgb(theme["bg_gradient_top"]) else tag_fg, font=ft)
+        save(img)
+
+    # ---- poll frame --------------------------------------------------------
+    if poll_parts:
+        q, a, b = poll_parts
+        img = base.copy()
+        d = ImageDraw.Draw(img)
+        top_row(d, "QUICK POLL", len(paths) + 1)
+        f_q, q_lines, q_size = fit_wrapped(d, limit_words(q, 25), CW - 100, 5, 66, 48, bold=True)
+        q_h = int(round(q_size * 1.18)) * len(q_lines)
+        card_h = 48 + 30 + q_h + 100
+        opt_h, gap = 120, 30
+        group = card_h + 50 + 2 * opt_h + gap + 70
+        y = BRIEF_SAFE_Y0 + 100 + max(0, ((BRIEF_SAFE_Y1 - 70 - BRIEF_SAFE_Y0 - 100) - group) // 2)
+        draw_card_with_shadow(d, [(X0, y), (X1, y + card_h)], radius=26, fill=card_fill, outline=accent, width=3,
+                              shadow=card_shadow)
+        yy = pill(d, X0 + 50, y + 50, "YOUR CALL") + 30
+        for ln in q_lines:
+            d.text((X0 + 50, yy), ln, fill=text_rgb, font=f_q)
+            yy += int(round(q_size * 1.18))
+        y_opt = y + card_h + 50
+        for k, opt in enumerate((a, b)):
+            oy = y_opt + k * (opt_h + gap)
+            d.rounded_rectangle([(X0 + 30, oy), (X1 - 30, oy + opt_h)], radius=20,
+                                fill=theme["card_sub_fill"] if dark_card else card_fill,
+                                outline=accent if k == 0 else theme["secondary_accent_rgb"], width=3)
+            fo, ol, _ = fit_wrapped(d, opt, CW - 160, 1, 44, 32, bold=True)
+            d.text((X0 + 70, oy + (opt_h - 52) // 2), f"{'AB'[k]}   {ol[0] if ol else opt}", fill=text_rgb, font=fo)
+        d.text((X0 + 30, y_opt + 2 * opt_h + gap + 26), "Vote with the poll, or reply A or B.", fill=on_bg,
+               font=get_font(30))
+        save(img)
+
+    # ---- reel teaser frame -------------------------------------------------
+    if teaser:
+        img = base.copy()
+        d = ImageDraw.Draw(img)
+        top_row(d, "TODAY'S REEL", len(paths) + 1)
+        t_title = " ".join(str(teaser.get("title") or "").split())
+        t_hook = limit_words(str(teaser.get("hook") or ""), 18)
+        f_t, t_lines, t_size = fit_wrapped(d, t_title, CW, 3, 66, 50, bold=True)
+        y = BRIEF_SAFE_Y0 + 110
+        for ln in t_lines:
+            d.text((X0, y), ln, fill=on_bg, font=f_t)
+            y += int(round(t_size * 1.14))
+        if t_hook:
+            f_h, h_lines, h_size = fit_wrapped(d, t_hook, CW, 3, 40, 34)
+            y += 10
+            for ln in h_lines:
+                d.text((X0, y), ln, fill=on_bg, font=f_h)
+                y += int(round(h_size * 1.26))
+        y += 40
+        # 9:16 preview slot (reel frame when given, else a play card) - the Reel sticker sits here
+        slot_bottom = BRIEF_SAFE_Y1 - 90
+        slot_h = max(360, slot_bottom - y)
+        slot_w = int(slot_h * 9 / 16)
+        sx0 = (W - slot_w) // 2
+        thumb = None
+        for key in ("thumbnail_path", "frame_path"):
+            p = str(teaser.get(key) or "")
+            if p and Path(p).exists():
+                try:
+                    thumb = Image.open(p).convert("RGB")
+                except Exception:
+                    thumb = None
+        if thumb is not None:
+            from src.source_visuals import paste_card
+            paste_card(img, thumb, (sx0, y, sx0 + slot_w, y + slot_h), radius=28, outline=accent, outline_w=4)
+            d = ImageDraw.Draw(img)
+        else:
+            draw_card_with_shadow(d, [(sx0, y), (sx0 + slot_w, y + slot_h)], radius=28, fill=card_fill,
+                                  outline=accent, width=4, shadow=card_shadow)
+        cx, cy, r = W // 2, y + slot_h // 2, 70
+        d.ellipse([(cx - r, cy - r), (cx + r, cy + r)], fill=accent)
+        d.polygon([(cx - 22, cy - 36), (cx - 22, cy + 36), (cx + 40, cy)], fill=_ink_on(accent))
+        line = f"Watch it now on {BRAND_HANDLE}"
+        fl = get_font(32, bold=True)
+        bb = d.textbbox((0, 0), line, font=fl)
+        d.text(((W - (bb[2] - bb[0])) // 2, BRIEF_SAFE_Y1 - 60), line, fill=on_bg, font=fl)
+        save(img)
+
+    # ---- reply / DM prompt frame ------------------------------------------
+    img = base.copy()
+    d = ImageDraw.Draw(img)
+    top_row(d, "YOUR TURN", len(paths) + 1)
+    prompt = " ".join(str(cta or "").split()) or "Which story should we break down next? Reply and tell us."
+    f_p, p_lines, p_size = fit_wrapped(d, limit_words(prompt, 30), CW - 100, 6, 70, 50, bold=True)
+    p_h = int(round(p_size * 1.16)) * len(p_lines)
+    card_h = 70 + p_h + 70 + 110 + 60
+    y = BRIEF_SAFE_Y0 + 100 + max(0, ((BRIEF_SAFE_Y1 - 200 - BRIEF_SAFE_Y0 - 100) - card_h) // 2)
+    draw_card_with_shadow(d, [(X0, y), (X1, y + card_h)], radius=28, fill=card_fill, outline=accent, width=3,
+                          shadow=card_shadow)
+    yy = y + 70
+    for ln in p_lines:
+        d.text((X0 + 50, yy), ln, fill=text_rgb, font=f_p)
+        yy += int(round(p_size * 1.16))
+    yy += 50
+    d.rounded_rectangle([(X0 + 50, yy), (X1 - 50, yy + 96)], radius=48, fill=theme["card_sub_fill"] if dark_card else (241, 245, 249),
+                        outline=card_outline, width=2)
+    d.text((X0 + 90, yy + 28), "Reply to this story or DM us", fill=muted, font=get_font(34))
+    d.text((X0, BRIEF_SAFE_Y1 - 120), BRAND_HANDLE, fill=on_bg, font=get_font(48, bold=True))
+    d.text((X0, BRIEF_SAFE_Y1 - 50), "Facts from official sources. AI-generated visuals.", fill=on_bg,
+           font=get_font(24))
+    save(img)
+    return paths
+
+
 if __name__ == "__main__":
     test_directive = {
         "title": "Gemini 2.5 Flash: Autonomous SWE-bench Leap",
@@ -901,7 +1734,7 @@ if __name__ == "__main__":
         "body_narration": "DeepMind confirmed real-time multimodal reasoning and native coding automation inside Gemini 2.5. Benchmark data shows significant gains across complex multi-file repo edits and automated tests.",
         "call_to_action": "Will multimodal test-time compute make all single-pass code models obsolete?"
     }
-    slides = generate_carousel_deck(test_directive, "test_7page_deck")
-    print(f"Generated {len(slides)} poster pages successfully:")
+    slides = generate_carousel_deck(test_directive, "test_deck")
+    print(f"Generated {len(slides)} carousel slides successfully:")
     for s in slides:
         print(" -", s)

@@ -1,9 +1,9 @@
 {
   "mission": "Fast, accurate, visual AI updates for developers and builders. Official sources only.",
   "daily_targets": {
-    "reel": 3,
-    "post": 2,
-    "story": 3
+    "reel": 2,
+    "post": 1,
+    "story": 0
   },
   "max_per_org_per_day": 2,
   "format_rules": {
@@ -15,5 +15,6 @@
     "funding/IPO/lawsuit news unless it changes what developers can use",
     "pure marketing posts"
   ],
-  "plan_ttl_hours": 6
+  "plan_ttl_hours": 6,
+  "_doc_targets": "Research spec (reports/AI news social format playbook.md): ~1-2 reels/day (TikTok 1-2/day, IG 4-7/week, Shorts daily), 1 carousel/day, Stories = one 5-8 frame daily brief posted by the scheduler (STORY_MODE=daily_brief)."
 }

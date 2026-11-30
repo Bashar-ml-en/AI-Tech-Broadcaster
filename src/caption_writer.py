@@ -27,13 +27,13 @@ BRAND_HANDLE = "@Eraof_Ai"
 
 PLATFORM_RULES: Dict[str, Dict[str, Any]] = {
     "instagram": {"max_chars": 2200, "hashtags": (3, 5), "link": "domain",
-                  "style": "Hook line, 2-4 short paragraphs, a question, then hashtags. Links are not clickable."},
-    "facebook": {"max_chars": 1500, "hashtags": (0, 3), "link": "url",
-                 "style": "Conversational, 2-3 short paragraphs, source link, a question."},
+                  "style": "First line names the model/company (search keywords) and hooks; then 2-4 short paragraphs, the 'what this means for you' line, a question, then 3-5 specific hashtags. Links are not clickable."},
+    "facebook": {"max_chars": 1500, "hashtags": (0, 3), "link": "comment",
+                 "style": "Conversational, 2-3 short paragraphs, a question. No link in the text (it goes in the first comment)."},
     "tiktok": {"max_chars": 300, "hashtags": (3, 5), "link": "none",
                "style": "One punchy line plus one supporting line. Searchable keywords. No links."},
-    "threads": {"max_chars": 500, "hashtags": (0, 1), "link": "url",
-                "style": "Conversational take in 2-3 sentences, ends with a question. One topic tag max."},
+    "threads": {"max_chars": 500, "hashtags": (0, 1), "link": "comment",
+                "style": "Conversational take in 2-3 sentences, ends with a question. One topic tag max. No link (it goes in a reply)."},
     "x": {"max_chars": 280, "hashtags": (0, 2), "link": "url",
           "style": "One tight sentence with the key fact, then the source link. URLs count as 23 chars."},
     "telegram": {"max_chars": 1000, "hashtags": (0, 2), "link": "url",
@@ -108,6 +108,7 @@ def enforce(platform: str, text: str, *, url: str, lab: str, fmt: str, base_tags
     # Links: platform-appropriate form, exactly once. Source line, AI label and
     # hashtags form a protected tail; only the body is ever shortened.
     body = _URL_RE.sub("", body).strip() if (rules["link"] != "url" or url) else body
+    # "comment": Meta/Threads favour link-free captions; the link is posted as the first comment/reply.
     tail: List[str] = []
     if rules["link"] == "url" and url:
         tail.append(url if platform == "x" else f"Source: {url}")
@@ -152,7 +153,8 @@ def deterministic_caption(platform: str, f: Dict[str, str], *, url: str, lab: st
     elif platform == "youtube":
         text = "\n".join(x for x in (title[:90], "", hook, impl, proof_line) if x is not None)
     else:  # instagram / facebook
-        text = "\n\n".join(x for x in (hook or title, mech, impl, proof_line, q) if x)
+        send = f.get("send_line", "")
+        text = "\n\n".join(x for x in (hook or title, mech, proof_line, send or impl, q) if x)
     return enforce(platform, text, url=url, lab=lab, fmt=fmt, base_tags=_base_tags(lab, fmt))
 
 
@@ -171,6 +173,7 @@ how it works: {f.get('mechanism')}
 why it matters: {f.get('implication')}
 numbers: {f.get('proof')}
 question for the audience: {f.get('question')}
+what this means for you (forwardable line): {f.get('send_line')}
 lab: {lab}
 source: {url}
 
@@ -209,6 +212,10 @@ def write_captions(fields: Dict[str, str], *, url: str, lab: str, fmt: str,
             logger.info("[Captions] %s caption had ungrounded numbers %s; using deterministic copy.", p, bad)
         out[p] = deterministic_caption(p, fields, url=url, lab=lab, fmt=fmt)
 
+    # Link-in-comment platforms get their source link as a separate first comment/reply.
+    for p in platforms:
+        if PLATFORM_RULES[p]["link"] == "comment" and url:
+            out[f"{p}_first_comment"] = f"Source: {url}"
     out["short_form"] = out.get("instagram") or next(iter(out.values()), "")
     out["microblog"] = out.get("threads") or out.get("x") or out["short_form"]
     return out

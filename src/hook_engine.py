@@ -122,8 +122,21 @@ def _select_variant(ranked: List[tuple], min_score: float) -> tuple:
     top, top_score = ranked[0]
     # Only explore among near-equals: never trade a clearly better hook for a test.
     margin = float(os.getenv("HOOK_EXPLORE_MARGIN", "1.0"))
+    # A lower-judged pattern may still win if real posts have proven it better than the top one.
     floor = max(min_score, top_score - margin)
-    eligible = [(c, s) for c, s in ranked if s >= floor]
+
+    def _proven(variant: Dict[str, Any]) -> bool:
+        try:
+            from src import experiments
+            stats = experiments.arm_stats("hook_pattern")
+            mine = stats.get(str(variant.get("pattern") or "").strip().lower()) or {}
+            best = stats.get(str(top.get("pattern") or "").strip().lower()) or {}
+            need = int(os.getenv("EXPERIMENT_MIN_SAMPLES", "5"))
+            return mine.get("n", 0) >= need and (mine.get("mean") or 0) > (best.get("mean") or 0)
+        except Exception:  # noqa: BLE001 - no evidence means no exception to the margin
+            return False
+
+    eligible = [(c, s) for c, s in ranked if s >= floor or (s >= min_score and _proven(c))]
     patterns = []
     for c, _ in eligible:
         p = str(c.get("pattern") or "").strip().lower()

@@ -1,6 +1,45 @@
-"""Shared pytest fixtures."""
+"""Shared pytest fixtures and the safety block every test runs under.
 
-import pytest
+Until 2026-11-30 tests loaded config/.env (PUBLISH_MODE=auto, real tokens) and posted
+to the public Telegram channel, uploaded TikTok drafts and spent Gemini quota. This
+block runs BEFORE any src module is imported:
+  * config/.env is never loaded and live credentials are stripped from the environment
+  * PUBLISH_MODE=simulate, Telegram mirror off, a throwaway database
+  * all non-loopback network access is refused, in subprocesses too
+"""
+
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+_GUARD_DIR = Path(__file__).resolve().parent / "_netguard"
+_TMP = Path(tempfile.mkdtemp(prefix="era_tests_"))
+_SECRET = re.compile(r"(_KEY|_TOKEN|_SECRET|_PASSWORD|_OPEN_ID)$|^TELEGRAM_|^META_|^THREADS_|^TIKTOK_|^X_|^YOUTUBE_"
+                     r"|^CLOUDFLARE_|^R2_|^AYRSHARE_|^FREEVIDEO_|^GEMINI_API|^PEXELS|^PIXABAY|^ELEVENLABS|^POSTIZ")
+for _name in [n for n in os.environ if _SECRET.search(n)]:
+    del os.environ[_name]
+os.environ.update({
+    "PYTHON_DOTENV_DISABLED": "1",  # python-dotenv >= 1.2: load_dotenv() becomes a no-op
+    "PUBLISH_MODE": "simulate",
+    "TELEGRAM_MIRROR": "false",
+    "DATABASE_PATH": str(_TMP / "tests.db"),
+    "ERA_TEST_NETGUARD": "1",
+    "ERA_TEST_NETGUARD_LOG": str(_TMP / "blocked.log"),
+    "PYTHONPATH": os.pathsep.join(filter(None, [str(_GUARD_DIR), os.environ.get("PYTHONPATH", "")])),
+})
+sys.path.insert(0, str(_GUARD_DIR))
+import importlib.util  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("era_netguard", _GUARD_DIR / "sitecustomize.py")
+_spec.loader.exec_module(importlib.util.module_from_spec(_spec))
+
+import dotenv  # noqa: E402
+import pytest  # noqa: E402
+
+dotenv.load_dotenv = lambda *a, **k: False  # belt and braces, before any src import
+
 
 
 @pytest.fixture(autouse=True)
@@ -22,3 +61,30 @@ def _isolate_runtime_state(tmp_path, monkeypatch):
     monkeypatch.setenv("EDITORIAL_CONFIG_PATH", str(tmp_path / "editorial.json"))
     monkeypatch.setenv("YOUTUBE_COOLDOWN_PATH", str(tmp_path / "youtube_cooldown.json"))
     yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _throwaway_database():
+    from src.webhook_server import init_db
+    init_db()
+    yield
+
+
+def pytest_terminal_summary(terminalreporter):
+    log = _TMP / "blocked.log"
+    if log.exists():
+        hosts = {}
+        for line in log.read_text().splitlines():
+            hosts.setdefault(line.split("\t")[-1], set()).add(line.split("\t")[0].split(" ")[0])
+        terminalreporter.write_sep("-", "network attempts blocked during tests")
+        for h, t in sorted(hosts.items()):
+            terminalreporter.write_line(f"{h}: {', '.join(sorted(t))[:300]}")
+
+
+@pytest.fixture(autouse=True)
+def _restore_environment():
+    """Some code under test writes os.environ directly (e.g. token refresh); undo it after each test."""
+    before = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(before)

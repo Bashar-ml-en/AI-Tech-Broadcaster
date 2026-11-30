@@ -48,3 +48,7 @@ storage/youtube_cooldown.json
 storage/brain_plan.json
 storage/experiment_policy.json
 storage/reports/
+
+# Secret-bearing env backups
+config/.env.*
+!config/.env.example

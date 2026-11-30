@@ -82,7 +82,9 @@ def test_aegis_cycle_lock_clear():
     assert response_second.json()["status"] == "not_found"
 
 
-def test_aegis_broadcast_trigger():
+def test_aegis_broadcast_trigger(monkeypatch):
+    from src import pipeline
+    monkeypatch.setattr(pipeline, "execute_broadcast_cycle", lambda **k: {"status": "mocked"})
     client = TestClient(app)
     response = client.post("/api/broadcast/trigger", json={"format": "reel", "force": True}, headers=AUTH)
     assert response.status_code == 200

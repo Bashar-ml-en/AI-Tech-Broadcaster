@@ -22,7 +22,8 @@ RADAR = [
 
 def _obs(**kw):
     o = {"radar": list(RADAR), "coverage": [], "kpis": {}, "policy": {}, "accounts": {},
-         "budget": {"reel": 2, "post": 1, "story": 2, "total": 4}, "editorial": dict(brain.DEFAULT_EDITORIAL)}
+         "budget": {"reel": 2, "post": 1, "story": 2, "total": 4},
+         "editorial": dict(brain.DEFAULT_EDITORIAL, daily_targets={"reel": 3, "post": 2, "story": 3})}
     o.update(kw)
     return o
 
@@ -142,6 +143,7 @@ def test_scheduler_skips_format_when_plan_has_nothing(monkeypatch, tmp_path):
     from src import pipeline, scheduler
 
     monkeypatch.setenv("ENABLE_BRAIN", "true")
+    monkeypatch.setenv("STORY_MODE", "per_story")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     brain.make_plan(obs=_obs(radar=[]))  # quiet day: empty but valid plan
     monkeypatch.setattr(pipeline, "execute_broadcast_cycle",

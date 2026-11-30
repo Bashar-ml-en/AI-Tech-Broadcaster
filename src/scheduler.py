@@ -253,6 +253,8 @@ class Scheduler:
         cap = self._cap_reached(fmt, now)
         if cap:
             return {"status": "capped", "reason": cap}
+        if fmt == "story" and os.getenv("STORY_MODE", "daily_brief").strip().lower() == "daily_brief":
+            return self.run_story_brief(now)
         if _env_true("ENABLE_BRAIN"):
             from src import brain
 
@@ -268,6 +270,22 @@ class Scheduler:
                 # beats filling the slot with weak stories. (Breaking news still uses the radar lane.)
                 return {"status": "editor_skipped", "reason": f"no {fmt} worth publishing in the current plan"}
         return self._run_cycle(fmt, now)
+
+    def run_story_brief(self, now: float) -> Dict[str, Any]:
+        """One 5-8 frame Story brief per day, posted once enough of today's news is out."""
+        day = SchedulerState._day(now)
+        if self.state.data.get("story_brief_day") == day:
+            return {"status": "done_today"}
+        earliest = _env_int("STORY_BRIEF_EARLIEST_HOUR_UTC", 15)
+        if datetime.fromtimestamp(now, tz=timezone.utc).hour < earliest:
+            return {"status": "waiting", "reason": f"brief posts after {earliest}:00 UTC"}
+        from src import story_brief
+
+        res = story_brief.run_daily_brief(now)
+        if res.get("post_id"):
+            self.state.data["story_brief_day"] = day
+            self.state.bump("story", now)
+        return res
 
     @staticmethod
     def run_plan(now: float) -> Dict[str, Any]:

@@ -3,7 +3,7 @@ Multi-Style Visual Rotator & Performance-Weighted Bandit Engine for AI Tech Broa
 
 Provides:
 - Canonical `STYLES` tuple and `STYLE_THEMES` structured visual theme table shared by
-  `carousel_generator.py` (1080x1080 carousels & 1080x1920 stories) and
+  `carousel_generator.py` (1080x1350 carousels & 1080x1920 stories) and
   `video_synthesizer.py` (1080x1920 30fps stabilized CEO presenter reels).
 - `pick_style()`: SQLite-backed rotation with a strict non-repetition rule (NEVER repeats
   either of the last 2 styles on the same platform) and performance-weighted bandit

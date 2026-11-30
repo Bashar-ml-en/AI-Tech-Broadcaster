@@ -42,7 +42,7 @@ FORMATS = ("reel", "post", "story")
 
 DEFAULT_EDITORIAL: Dict[str, Any] = {
     "mission": "Fast, accurate, visual AI updates for developers and builders. Official sources only.",
-    "daily_targets": {"reel": 3, "post": 2, "story": 3},
+    "daily_targets": {"reel": 3, "post": 1, "story": 0},  # stories = one daily brief (scheduler), not planned slots
     "max_per_org_per_day": 2,
     "format_rules": {
         "reel": "model launches and product releases people can try; strongest visual hook",

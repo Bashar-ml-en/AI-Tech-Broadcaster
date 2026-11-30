@@ -114,3 +114,29 @@ def test_exploration_only_among_near_equal_hooks(monkeypatch):
               ({"pattern": "scriptwriter", "text": "c"}, 7.0)]
     chosen, score, _ = hook_engine._select_variant(ranked, 6.5)
     assert score >= 8.1  # 7.0 is more than 1 point below the best, so never chosen
+
+
+def test_facebook_threads_link_moves_to_first_comment():
+    out = cw.write_captions(FIELDS, url=URL, lab="DeepSeek", fmt="post", platforms=["facebook", "threads", "instagram"])
+    assert URL not in out["facebook"] and URL not in out["threads"]
+    assert out["facebook_first_comment"] == f"Source: {URL}" == out["threads_first_comment"]
+    assert "instagram_first_comment" not in out
+
+
+def test_first_comment_posted_only_after_live_publish():
+    import json as _json
+    import httpx as _httpx
+    from src.first_comment import post_first_comment
+
+    seen = []
+    client = _httpx.Client(transport=_httpx.MockTransport(lambda r: seen.append(r) or _httpx.Response(200, json={"id": "c1"})))
+    rec = {"captions_json": _json.dumps({"facebook_first_comment": f"Source: {URL}"})}
+    import os
+    os.environ["META_PAGE_ACCESS_TOKEN"] = "tok-test"
+    try:
+        assert post_first_comment("facebook", {"status": "simulated", "mode": "simulated", "remote_id": "1"}, rec, client) is None
+        assert seen == []
+        assert post_first_comment("facebook", {"status": "published", "mode": "live", "remote_id": "123_456"}, rec, client) == "first_comment:ok"
+        assert "/123_456/comments" in str(seen[0].url)
+    finally:
+        del os.environ["META_PAGE_ACCESS_TOKEN"]
