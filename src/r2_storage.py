@@ -50,7 +50,7 @@ PLATFORM_MEDIA_LIMITS = {
         "max_size_mb": 8,
         "max_slides": 10,
         "min_slides": 2,
-        "allowed_formats": [".jpg", ".jpeg", ".png"],
+        "allowed_formats": [".jpg", ".jpeg"],
     },
     "facebook_reel": {
         "max_size_mb": 100,
@@ -110,9 +110,27 @@ def upload_to_public_bridge(file_path: Path, filename: str) -> Optional[str]:
     Fallback Public HTTPS Media Bridge when Cloudflare R2 endpoint has SSL handshake issues.
     Attempts transient HTTPS file staging (catbox / 0x0.st) or falls back to PUBLIC_URL/media/{filename}.
     """
-    if PUBLIC_URL and PUBLIC_URL.startswith("https://"):
-        return f"{PUBLIC_URL}/media/{filename}"
+    # Never hand out a link we did not upload to: only return it if it really serves the file.
+    if PUBLIC_URL.startswith("https://"):
+        url = f"{PUBLIC_URL}/media/{filename}"
+        if verify_public_url(url):
+            return url
     return None
+
+
+def ensure_jpeg(path: Path) -> Path:
+    """Instagram only accepts JPEG images, so PNG/WebP slides are converted (sRGB, quality 92)."""
+    if path.suffix.lower() not in (".png", ".webp"):
+        return path
+    from PIL import Image
+
+    out = path.with_suffix(".jpg")
+    with Image.open(path) as im:
+        im = im.convert("RGBA")
+        flat = Image.new("RGB", im.size, (255, 255, 255))
+        flat.paste(im, mask=im.getchannel("A"))
+        flat.save(out, "JPEG", quality=92, subsampling=0, optimize=True)
+    return out
 
 
 def stage_media_asset(
@@ -130,6 +148,12 @@ def stage_media_asset(
     if not src_path.exists():
         raise FileNotFoundError(f"Media file not found at: {file_path}")
 
+    original_suffix = src_path.suffix
+    src_path = ensure_jpeg(src_path)
+    if src_path.suffix != original_suffix:
+        content_type = None
+        if destination_key:
+            destination_key = str(Path(destination_key).with_suffix(src_path.suffix))
     filename = src_path.name
     if not destination_key:
         destination_key = f"media/{filename}"
@@ -159,6 +183,10 @@ def stage_media_asset(
                     ContentType=content_type,
                 )
             public_cdn_url = f"{PUBLIC_URL}/{destination_key}"
+            if not verify_public_url(public_cdn_url):
+                raise RuntimeError(
+                    "uploaded, but CLOUDFLARE_R2_PUBLIC_URL does not serve the file "
+                    "(it must be the bucket's r2.dev or custom domain)")
             logger.info("Asset hosted successfully on R2: %s", public_cdn_url)
             return MediaRef(
                 local_path=str(staged_copy),
@@ -222,7 +250,9 @@ def verify_public_url(url: Optional[str], timeout_sec: float = 10.0) -> bool:
         with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
             resp = client.head(url)
             if resp.status_code in (200, 206):
-                return True
+                # A web app's catch-all page also answers 200: insist on actual media.
+                ctype = resp.headers.get("content-type", "").lower()
+                return ctype.startswith(("image/", "video/", "audio/", "application/octet-stream"))
             # Fallback to ranged GET if server rejects HEAD
             if resp.status_code in (403, 405):
                 get_resp = client.get(url, headers={"Range": "bytes=0-1024"})

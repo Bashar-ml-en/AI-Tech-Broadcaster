@@ -226,7 +226,9 @@ def build_threads_text(post_record: dict, max_len: int = 500) -> str:
         try:
             parsed = json.loads(captions_json)
             # Preference order: microblog > threads > short_form
-            if format_type == "story" and parsed.get("microblog"):
+            if parsed.get("threads"):
+                base_text = parsed["threads"]
+            elif format_type == "story" and parsed.get("microblog"):
                 base_text = parsed["microblog"]
             elif parsed.get("threads"):
                 base_text = parsed["threads"]
@@ -455,6 +457,7 @@ def publish_to_threads(
         if effective_media_type == "TEXT":
             payload = {
                 "media_type": "TEXT",
+                "is_made_with_ai": "true",
                 "text": text_content,
                 "access_token": token
             }
@@ -478,6 +481,7 @@ def publish_to_threads(
             hosted_media = next((m for m in media_list if m.get("hosted") and m.get("public_url")), None)
             payload = {
                 "media_type": "IMAGE",
+                "is_made_with_ai": "true",
                 "image_url": hosted_media["public_url"],
                 "text": text_content,
                 "access_token": token
@@ -499,6 +503,7 @@ def publish_to_threads(
             hosted_media = next((m for m in media_list if m.get("hosted") and m.get("public_url")), None)
             payload = {
                 "media_type": "VIDEO",
+                "is_made_with_ai": "true",
                 "video_url": hosted_media["public_url"],
                 "text": text_content,
                 "access_token": token
@@ -560,6 +565,7 @@ def publish_to_threads(
 
             carousel_payload = {
                 "media_type": "CAROUSEL",
+                "is_made_with_ai": "true",
                 "children": ",".join(child_ids),
                 "text": text_content,
                 "access_token": token

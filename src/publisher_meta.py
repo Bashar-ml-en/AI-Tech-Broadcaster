@@ -18,7 +18,7 @@ import time
 import json
 import logging
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 import httpx
 from dotenv import load_dotenv
 
@@ -265,13 +265,13 @@ def diagnose_meta_connection(
     }
 
 
-def build_caption(headline: str, captions_json: Optional[str] = None, max_len: int = 2200) -> str:
+def build_caption(headline: str, captions_json: Optional[str] = None, max_len: int = 2200, platform: str = "instagram") -> str:
     """Format caption with safe word-boundary truncation preserving hashtags and source."""
     caption_text = f"{headline}\n\n#AI #TechNews #Innovation #EraOfAI"
     if captions_json:
         try:
             parsed = json.loads(captions_json)
-            short = parsed.get("short_form")
+            short = parsed.get(platform) or parsed.get("short_form")
             if short:
                 caption_text = short
         except Exception:
@@ -363,6 +363,7 @@ def publish_instagram_reel(
             "video_url": video_url,
             "caption": caption,
             "share_to_feed": "true",
+            "is_ai_generated": "true",
             "access_token": META_PAGE_ACCESS_TOKEN
         }
         c_resp = c.post(f"{GRAPH_BASE_URL}/{ig_id}/media", data=create_payload)
@@ -481,6 +482,7 @@ def publish_instagram_photo(
             data={
                 "image_url": image_url,
                 "caption": caption,
+                "is_ai_generated": "true",
                 "access_token": META_PAGE_ACCESS_TOKEN
             }
         )
@@ -583,13 +585,13 @@ def publish_instagram_carousel(
             else:
                 logger.warning("Carousel slide container failed (%s): %s", resp.status_code, resp.text)
 
-        if len(child_ids) < 2:
+        if len(child_ids) != len(valid_urls):  # never publish a deck with missing slides
             return PlatformResult(
                 platform="instagram",
                 status="failed",
                 mode="live",
                 error_code="IG_CAROUSEL_SLIDE_FAILED",
-                error_message=f"Created {len(child_ids)} slides; minimum 2 required",
+                error_message=f"Only {len(child_ids)} of {len(valid_urls)} slides were accepted; nothing published",
                 attempts=1,
                 latency_ms=int((time.time() - start_t) * 1000)
             )
@@ -601,6 +603,8 @@ def publish_instagram_carousel(
                 "media_type": "CAROUSEL",
                 "children": ",".join(child_ids),
                 "caption": caption,
+                # Carousel container only: Instagram rejects this field on children.
+                "is_ai_generated": "true",
                 "access_token": META_PAGE_ACCESS_TOKEN
             }
         )
@@ -874,7 +878,7 @@ def publish_facebook_photo(
                         "message": caption,
                         "access_token": META_PAGE_ACCESS_TOKEN
                     },
-                    files={"source": (p.name, f, "image/png")}
+                    files={"source": (p.name, f, "image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png")}
                 )
         else:
             resp = c.post(
@@ -895,7 +899,7 @@ def publish_facebook_photo(
                             "message": caption,
                             "access_token": META_PAGE_ACCESS_TOKEN
                         },
-                        files={"source": (p.name, f, "image/png")}
+                        files={"source": (p.name, f, "image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png")}
                     )
 
         if resp.status_code == 200:
@@ -931,6 +935,83 @@ def publish_facebook_photo(
         )
 
 
+def _frames_result(platform: str, ids: List[str], total: int, start_t: float, error: str,
+                   permalink: str) -> PlatformResult:
+    """One result for a multi-frame Story. Partly published is recorded (never re-sent) with a clear note."""
+    base = dict(platform=platform, mode="live", attempts=1, latency_ms=int((time.time() - start_t) * 1000))
+    if not ids:
+        return PlatformResult(status="failed", error_code="STORY_FRAMES_FAILED", error_message=error[:300], **base)
+    note = f"story_frames:{len(ids)}/{total}" + (f" stopped: {error[:120]}" if error else "")
+    return PlatformResult(status="published", remote_id=ids[0], permalink=permalink, note=note, **base)
+
+
+def publish_instagram_story_frames(urls: List[str], client: Optional[httpx.Client] = None) -> PlatformResult:
+    """Instagram Stories take one image per container, so each frame is published in order."""
+    start_t, ids, error = time.time(), [], ""
+    for url in urls[:10]:
+        res = publish_instagram_story(url, client=client)
+        if res.get("status") != "published":
+            error = f"{res.get('error_code')}: {res.get('error_message')}"
+            break  # stop: later frames would be out of order
+        ids.append(str(res.get("remote_id")))
+    return _frames_result("instagram", ids, len(urls), start_t, error or ("" if urls else "no hosted frames"),
+                          "https://www.instagram.com/stories/")
+
+
+def _fb_unpublished_photo(url: str, c: httpx.Client) -> Tuple[Optional[str], str]:
+    r = c.post(f"{GRAPH_BASE_URL}/{META_PAGE_ID}/photos",
+               data={"url": url, "published": "false", "access_token": META_PAGE_ACCESS_TOKEN})
+    return (r.json().get("id"), "") if r.status_code == 200 else (None, r.text[:200])
+
+
+def publish_facebook_story_frames(urls: List[str], client: Optional[httpx.Client] = None) -> PlatformResult:
+    """Page Stories: upload each frame unpublished, then post it via /photo_stories, in order."""
+    start_t, ids, error = time.time(), [], ""
+    c = client or httpx.Client(timeout=60.0)
+    try:
+        for url in urls[:10]:
+            photo_id, error = _fb_unpublished_photo(url, c)
+            if not photo_id:
+                break
+            r = c.post(f"{GRAPH_BASE_URL}/{META_PAGE_ID}/photo_stories",
+                       data={"photo_id": photo_id, "access_token": META_PAGE_ACCESS_TOKEN})
+            if r.status_code != 200:
+                error = r.text[:200]
+                break
+            ids.append(str(r.json().get("post_id") or photo_id))
+    except (httpx.HTTPError, ValueError) as exc:
+        error = str(exc)
+    return _frames_result("facebook", ids, len(urls), start_t, error,
+                          f"https://www.facebook.com/stories/{META_PAGE_ID}")
+
+
+def publish_facebook_multi_photo(urls: List[str], caption: str, client: Optional[httpx.Client] = None) -> PlatformResult:
+    """Feed post with every slide (previously only slide 1 reached Facebook)."""
+    start_t = time.time()
+    c = client or httpx.Client(timeout=60.0)
+    base = dict(platform="facebook", mode="live", attempts=1)
+    try:
+        photo_ids = []
+        for url in urls[:10]:
+            photo_id, error = _fb_unpublished_photo(url, c)
+            if not photo_id:
+                return PlatformResult(status="failed", error_code="FB_MULTI_PHOTO_UPLOAD_FAILED", error_message=error,
+                                      latency_ms=int((time.time() - start_t) * 1000), **base)
+            photo_ids.append(photo_id)
+        data = {"message": caption, "access_token": META_PAGE_ACCESS_TOKEN}
+        data.update({f"attached_media[{i}]": json.dumps({"media_fbid": pid}) for i, pid in enumerate(photo_ids)})
+        r = c.post(f"{GRAPH_BASE_URL}/{META_PAGE_ID}/feed", data=data)
+        ms = int((time.time() - start_t) * 1000)
+        if r.status_code == 200 and r.json().get("id"):
+            return PlatformResult(status="published", remote_id=r.json()["id"],
+                                  permalink=f"https://www.facebook.com/{r.json()['id']}", latency_ms=ms, **base)
+        return PlatformResult(status="failed", error_code="FB_MULTI_PHOTO_FAILED", error_message=r.text[:300],
+                              latency_ms=ms, **base)
+    except (httpx.HTTPError, ValueError) as exc:
+        return PlatformResult(status="failed", error_code="NETWORK_EXCEPTION", error_message=str(exc)[:300],
+                              latency_ms=int((time.time() - start_t) * 1000), **base)
+
+
 # ---------------------------------------------------------------------------
 # Master Meta Dispatcher (Instagram + Facebook)
 # ---------------------------------------------------------------------------
@@ -943,7 +1024,7 @@ def publish_to_instagram(
     """Publish content specifically to Instagram Professional Account."""
     format_type = post_record.get("format_type", "post")
     headline = post_record.get("headline", "AI Intelligence Update")
-    caption = build_caption(headline, post_record.get("captions_json"))
+    caption = build_caption(headline, post_record.get("captions_json"), platform="instagram")
     media_list = media_refs or []
     primary_media = media_list[0] if media_list else None
 
@@ -991,7 +1072,8 @@ def publish_to_instagram(
         else:
             return publish_instagram_photo(public_url, caption, client=c)
     elif format_type == "story":
-        return publish_instagram_story(public_url, client=c)
+        frames = [m["public_url"] for m in media_list if m.get("hosted") and m.get("public_url")]
+        return publish_instagram_story_frames(frames, client=c)
 
     return PlatformResult(
         platform="instagram",
@@ -1013,7 +1095,7 @@ def publish_to_facebook(
     """Publish content specifically to Facebook Page."""
     format_type = post_record.get("format_type", "post")
     headline = post_record.get("headline", "AI Intelligence Update")
-    caption = build_caption(headline, post_record.get("captions_json"))
+    caption = build_caption(headline, post_record.get("captions_json"), platform="facebook")
     media_list = media_refs or []
     primary_media = media_list[0] if media_list else None
 
@@ -1056,7 +1138,13 @@ def publish_to_facebook(
 
     if format_type in ("reel", "video"):
         return publish_facebook_reel(public_url, caption, client=c, local_path=local_path)
-    elif format_type in ("post", "story"):
+    hosted_images = [m["public_url"] for m in (media_refs or []) if m.get("hosted") and m.get("public_url")
+                     and not str(m["public_url"]).lower().endswith(".mp4")]
+    if format_type == "story" and hosted_images:
+        return publish_facebook_story_frames(hosted_images, client=c)
+    if format_type == "post" and len(hosted_images) >= 2:
+        return publish_facebook_multi_photo(hosted_images, caption, client=c)
+    if format_type in ("post", "story"):
         return publish_facebook_photo(public_url, caption, client=c, local_path=local_path)
 
     return PlatformResult(

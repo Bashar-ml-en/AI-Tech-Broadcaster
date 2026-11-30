@@ -33,7 +33,7 @@ if str(ROOT_DIR) not in sys.path:
 ENV_PATH = ROOT_DIR / "config" / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
-from src.publish_types import PlatformResult, MediaRef
+from src.publish_types import PlatformResult, MediaRef, is_draft_result
 from src.r2_storage import stage_media_asset, is_r2_configured
 from src.telegram_broadcaster import (
     send_telegram_post_carousel,
@@ -42,22 +42,19 @@ from src.telegram_broadcaster import (
     TELEGRAM_CHANNEL_ID,
     TELEGRAM_CHAT_ID,
 )
+# Publishing goes through src.platform_registry (see _publish_single_platform).
 from src.publisher_meta import (
-    publish_to_facebook,
-    publish_to_instagram,
     is_meta_configured,
     reload_meta_credentials,
     get_instagram_id,
     META_PAGE_ID,
 )
 from src.publisher_threads import (
-    publish_to_threads,
     is_threads_configured,
     reload_threads_credentials,
     THREADS_USER_ID,
 )
 from src.publisher_tiktok import (
-    publish_to_tiktok,
     is_tiktok_configured,
     reload_tiktok_credentials,
     ensure_tiktok_token,
@@ -65,7 +62,6 @@ from src.publisher_tiktok import (
 )
 
 from src.publisher_x import (
-    publish_to_x,
     is_x_configured,
     reload_x_credentials,
     diagnose_x_connection,
@@ -486,6 +482,32 @@ def classify_post_for_platform(row: Dict[str, Any], platform: str) -> Dict[str, 
         note = plat_entry.get("note")
         latency_ms = plat_entry.get("latency_ms", 0)
 
+        if is_draft_result(plat_entry):
+            # Inbox/creator drafts are NOT live: unreached, no permalink, awaiting manual post.
+            return {
+                "id": post_id,
+                "headline": headline,
+                "format_type": format_type,
+                "source_url": row.get("source_url", ""),
+                "media_url": media_url,
+                "created_at": created_at,
+                "published_at": published_at,
+                "reached": False,
+                "platform": p,
+                "platform_status": "draft",
+                "mode": mode,
+                "remote_id": remote_id,
+                "permalink": None,
+                "note": note,
+                "failure_code": "DRAFT_PENDING_MANUAL_POST",
+                "diagnosis": (
+                    "Delivered to the TikTok Creator Inbox as a draft; it is not public until "
+                    "the creator posts it from the TikTok app."
+                ),
+                "repair_action": "Post the draft from the TikTok app Inbox",
+                "latency_ms": latency_ms,
+            }
+
         if st == "published" and mode == "live":
             return {
                 "id": post_id,
@@ -593,6 +615,38 @@ def classify_post_for_platform(row: Dict[str, Any], platform: str) -> Dict[str, 
         "repair_action": repair_action,
         "latency_ms": 0,
     }
+
+
+def _publish_single_platform(
+    platform: str,
+    post_record: Dict[str, Any],
+    media_refs: List[MediaRef],
+) -> Optional[PlatformResult]:
+    """
+    Single-platform publish used by the heal path, routed through the shared
+    platform registry (same adapters as publisher_autonomous' dispatcher).
+
+    Heal-specific options: Facebook may stream local binaries, and TikTok media is
+    already prepared by _ensure_post_media_assets, so format conversion is allowed.
+    Telegram is a mirror channel, not a registry platform, and keeps its own sender.
+    """
+    if platform == "telegram":
+        return publish_to_telegram_channel(post_record, media_refs=media_refs)
+    from src import platform_registry, runlog
+    adapter = platform_registry.get(platform)
+    if adapter is None:
+        return None
+    opts: Dict[str, Any] = {}
+    if platform == "facebook":
+        opts["allow_local_binary"] = True
+    elif platform == "tiktok":
+        opts["allow_format_conversion"] = True
+    with runlog.ensure_run("heal") as rid:
+        result = adapter.publish(post_record, media_refs, **opts)
+    if isinstance(result, dict) and not result.get("run_id"):
+        result = dict(result)
+        result["run_id"] = rid
+    return result
 
 
 class PublishingSubagentOrchestrator:
@@ -860,43 +914,8 @@ class PublishingSubagentOrchestrator:
             os.environ["PUBLISH_MODE"] = "live"
 
         try:
-            if p == "telegram":
-                result = publish_to_telegram_channel(post_record, media_refs=media_refs)
-            elif p == "tiktok":
-                primary_video_ref: Optional[MediaRef] = None
-                for m in media_refs:
-                    if m.get("local_path", "").endswith(".mp4"):
-                        primary_video_ref = m
-                        break
-                if not primary_video_ref and media_refs:
-                    primary_video_ref = media_refs[0]
-                result = publish_to_tiktok(
-                    post_record,
-                    media=primary_video_ref,
-                    allow_format_conversion=True
-                )
-            elif p == "facebook":
-                result = publish_to_facebook(
-                    post_record,
-                    media_refs=media_refs,
-                    allow_local_binary=True
-                )
-            elif p == "instagram":
-                result = publish_to_instagram(
-                    post_record,
-                    media_refs=media_refs
-                )
-            elif p == "threads":
-                result = publish_to_threads(
-                    post_record,
-                    media=media_refs
-                )
-            elif p == "x":
-                result = publish_to_x(
-                    post_record,
-                    media_refs=media_refs
-                )
-            else:
+            result = _publish_single_platform(p, post_record, media_refs)
+            if result is None:
                 return {"status": "error", "message": f"Unhandled platform {p}"}
         finally:
             os.environ["PUBLISH_MODE"] = prev_mode
@@ -914,12 +933,16 @@ class PublishingSubagentOrchestrator:
         existing_results.append(dict(result))
 
         # Recompute aggregate post publish_status
-        statuses = [r.get("status") for r in existing_results]
+        statuses = ["draft" if is_draft_result(r) else r.get("status") for r in existing_results]
         modes = [r.get("mode") for r in existing_results]
         if all(s == "published" for s in statuses) and any(m == "live" for m in modes):
             new_pub_status = "published"
-        elif any(s in ("published", "simulated") for s in statuses):
-            new_pub_status = "partial" if any(m == "live" and s == "published" for m, s in zip(modes, statuses)) else "simulated"
+        elif any(m == "live" and s == "published" for m, s in zip(modes, statuses)):
+            new_pub_status = "partial"
+        elif "draft" in statuses:
+            new_pub_status = "draft"
+        elif "simulated" in statuses:
+            new_pub_status = "simulated"
         else:
             new_pub_status = "failed"
 

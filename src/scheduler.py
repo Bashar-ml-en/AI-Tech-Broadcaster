@@ -1,0 +1,462 @@
+"""
+The single scheduler for AI Tech Broadcaster.
+
+Before this module there were four independent triggers (launchd `--sidecar`,
+the uvicorn startup loop, GitHub Actions -> Vercel cron, and manual CLI calls),
+none of which knew about the others. Now every long-running entry point
+(`manage.py run`, `manage.py sidecar`, `pipeline.py --sidecar`, the web
+server's startup hook) calls `run_forever()` here, and an instance lock makes
+sure only ONE scheduler runs per machine.
+
+Jobs (all intervals via env):
+  radar     SCHEDULE_RADAR_MINUTES (10)   breaking-news fast lane (Lab Radar)
+  story     SCHEDULE_STORY_MINUTES (15)
+  reel      SCHEDULE_REEL_MINUTES  (30)
+  post      SCHEDULE_POST_MINUTES  (60)
+  engage    SCHEDULE_ENGAGE_MINUTES (15)  comment ingest + Telegram approval cards
+  insights  SCHEDULE_INSIGHTS_HOURS (6)   metrics + repair + cloud sync
+
+Safety rails:
+  * Daily caps per format and overall (MAX_*_PER_DAY) so a bug or a busy news
+    day can never spam the accounts (TikTok already flagged us once).
+  * Cadence state persists in storage/scheduler_state.json, so restarts don't
+    re-fire everything at once.
+  * Chrono peak-window gating for scheduled formats (ENABLE_CHRONO_SCHEDULER).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import os
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("scheduler")
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+STATE_PATH = ROOT_DIR / "storage" / "scheduler_state.json"
+INSTANCE_LOCK_PATH = ROOT_DIR / "storage" / ".scheduler.lock"
+
+FORMATS = ("story", "reel", "post")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_true(name: str, default: str = "true") -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def intervals() -> Dict[str, int]:
+    """Job intervals in seconds (re-read each tick so env changes apply)."""
+    return {
+        "radar": max(60, _env_int("SCHEDULE_RADAR_MINUTES", 10) * 60),
+        "story": max(60, _env_int("SCHEDULE_STORY_MINUTES", 15) * 60),
+        "reel": max(60, _env_int("SCHEDULE_REEL_MINUTES", 30) * 60),
+        "post": max(60, _env_int("SCHEDULE_POST_MINUTES", 60) * 60),
+        "engage": max(60, _env_int("SCHEDULE_ENGAGE_MINUTES", 15) * 60),
+        "insights": max(300, _env_int("SCHEDULE_INSIGHTS_HOURS", 6) * 3600),
+        "plan": max(900, _env_int("BRAIN_PLAN_HOURS", 6) * 3600),
+        "review": max(3600, _env_int("REVIEW_INTERVAL_DAYS", 7) * 86400),
+    }
+
+
+def daily_caps() -> Dict[str, int]:
+    return {
+        "story": _env_int("MAX_STORIES_PER_DAY", 4),
+        "reel": _env_int("MAX_REELS_PER_DAY", 3),
+        "post": _env_int("MAX_POSTS_PER_DAY", 3),
+        "total": _env_int("MAX_TOTAL_PER_DAY", 8),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Chrono peak-window gate (moved here from webhook_server)
+# ---------------------------------------------------------------------------
+
+def chrono_gate_allows(format_type: str, now_ts: float, last_ts: Optional[float],
+                       interval_minutes: int) -> Tuple[bool, str]:
+    min_interval_sec = max(60, int(interval_minutes) * 60)
+    if last_ts is not None and (now_ts - last_ts) < min_interval_sec:
+        return False, "interval_not_elapsed"
+    if not _env_true("ENABLE_CHRONO_SCHEDULER"):
+        return True, "chrono_disabled"
+    try:
+        from src.chrono_optimizer import is_peak_window, next_slot
+
+        raw = os.getenv("ENABLED_PLATFORMS", "facebook,instagram,threads,tiktok")
+        platforms = [p.strip().lower() for p in raw.split(",")
+                     if p.strip().lower() in ("facebook", "instagram", "threads", "tiktok", "x")] or ["instagram"]
+        now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        if any(is_peak_window(p, format_type=format_type, now=now_dt) for p in platforms):
+            return True, "peak_window"
+        nxt = next_slot(platforms[0], format_type=format_type, now=now_dt)
+        max_defer_sec = max(min_interval_sec * 4, 4 * 3600)
+        if last_ts is not None and (now_ts - last_ts) >= max_defer_sec:
+            return True, f"max_defer_fallback(next_slot={nxt.isoformat()})"
+        return False, f"deferred_until_{nxt.isoformat()}"
+    except Exception as exc:  # chrono is an optimisation; never block publishing on it
+        logger.debug("Chrono check failed open for %s: %s", format_type, exc)
+        return True, "chrono_fallback_open"
+
+
+# ---------------------------------------------------------------------------
+# Persistent state
+# ---------------------------------------------------------------------------
+
+class SchedulerState:
+    def __init__(self, path: Optional[Path] = None):
+        self.path = Path(path or STATE_PATH)
+        self.data: Dict[str, Any] = {"last_run": {}, "daily": {}, "breaking_done": []}
+        self.load()
+
+    def load(self) -> None:
+        try:
+            if self.path.exists():
+                loaded = json.loads(self.path.read_text())
+                if isinstance(loaded, dict):
+                    self.data.update(loaded)
+        except (OSError, ValueError) as exc:
+            logger.warning("Scheduler state unreadable (%s); starting fresh.", exc)
+
+    def save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.data, indent=2))
+            tmp.replace(self.path)
+        except OSError as exc:
+            logger.warning("Could not persist scheduler state: %s", exc)
+
+    def last(self, job: str) -> Optional[float]:
+        v = self.data["last_run"].get(job)
+        return float(v) if v is not None else None
+
+    def mark(self, job: str, ts: float) -> None:
+        self.data["last_run"][job] = ts
+
+    @staticmethod
+    def _day(ts: float) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+
+    def count(self, fmt: str, ts: float) -> int:
+        return int(self.data["daily"].get(self._day(ts), {}).get(fmt, 0))
+
+    def bump(self, fmt: str, ts: float) -> None:
+        day = self._day(ts)
+        # keep only the last 7 days
+        self.data["daily"] = {d: v for d, v in self.data["daily"].items() if d >= self._day(ts - 7 * 86400)}
+        bucket = self.data["daily"].setdefault(day, {})
+        bucket[fmt] = int(bucket.get(fmt, 0)) + 1
+        bucket["total"] = int(bucket.get("total", 0)) + 1
+
+    def breaking_seen(self, url: str) -> bool:
+        return url in self.data.get("breaking_done", [])
+
+    def remember_breaking(self, url: str) -> None:
+        done: List[str] = self.data.setdefault("breaking_done", [])
+        done.append(url)
+        del done[:-200]
+
+
+# ---------------------------------------------------------------------------
+# Scheduler
+# ---------------------------------------------------------------------------
+
+class Scheduler:
+    def __init__(self, state: Optional[SchedulerState] = None):
+        self.state = state or SchedulerState()
+        self.status: Dict[str, Any] = {"phase": "idle", "last_result": None, "last_tick": None}
+
+    # -- helpers -----------------------------------------------------------
+    def _cap_reached(self, fmt: str, now: float) -> Optional[str]:
+        caps = daily_caps()
+        if self.state.count("total", now) >= caps["total"]:
+            return f"daily total cap {caps['total']} reached"
+        if fmt in caps and self.state.count(fmt, now) >= caps[fmt]:
+            return f"daily {fmt} cap {caps[fmt]} reached"
+        return None
+
+    def _run_cycle(self, fmt: str, now: float, candidates: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        from src import pipeline
+
+        self.status["phase"] = f"running:{fmt}"
+        try:
+            from src import runlog
+            ctx = runlog.run_context(f"cycle-{fmt}")
+        except Exception:  # runlog optional
+            import contextlib
+            ctx = contextlib.nullcontext()
+        with ctx:
+            return self._run_cycle_inner(fmt, now, candidates)
+
+    def _run_cycle_inner(self, fmt: str, now: float, candidates: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        from src import pipeline
+
+        try:
+            if candidates is not None:
+                res = pipeline.execute_broadcast_cycle(target_format=fmt, candidates_override=candidates)
+            else:
+                res = pipeline.execute_broadcast_cycle(target_format=fmt)
+        finally:
+            self.status["phase"] = "idle"
+        res = res or {"status": "no_new_stories"}
+        if res.get("post_id"):
+            self.state.bump(fmt, now)
+        self.status["last_result"] = {"format": fmt, "status": res.get("status"), "post_id": res.get("post_id")}
+        return res
+
+    # -- jobs --------------------------------------------------------------
+    def run_radar(self, now: float) -> Dict[str, Any]:
+        """Breaking-news fast lane: publish an official lab launch within minutes."""
+        if not _env_true("ENABLE_BREAKING_LANE"):
+            return {"status": "disabled"}
+        from src import pipeline, source_engine
+
+        hours = float(os.getenv("SOURCE_BREAKING_HOURS", "6"))
+        harvest = source_engine.harvest(max_age_hours=hours)
+        fresh = [s for s in harvest.breaking
+                 if not self.state.breaking_seen(s["url"]) and not pipeline.is_already_covered(s["url"], s["headline"])]
+        if not fresh:
+            return {"status": "no_breaking", "checked": len(harvest.signals)}
+
+        fmt = os.getenv("BREAKING_FORMAT", "reel").strip().lower()
+        fmt = fmt if fmt in FORMATS else "reel"
+        cap = self._cap_reached(fmt, now)
+        if cap:
+            return {"status": "capped", "reason": cap, "pending": [s["headline"] for s in fresh[:3]]}
+        last_breaking = self.state.last("breaking_publish")
+        min_gap = _env_int("BREAKING_MIN_GAP_MINUTES", 45) * 60
+        if last_breaking is not None and now - last_breaking < min_gap:
+            return {"status": "gap_wait", "pending": [s["headline"] for s in fresh[:3]]}
+
+        top = fresh[0]
+        logger.info("[Scheduler] BREAKING fast lane -> %s: %s (score %.1f)", fmt, top["headline"], top["score"])
+        self.state.remember_breaking(top["url"])
+        res = self._run_cycle(fmt, now, candidates=[top])
+        if res.get("post_id"):
+            self.state.mark("breaking_publish", now)
+            # A breaking publish also satisfies that format's next regular slot.
+            self.state.mark(fmt, now)
+        return {"status": "published" if res.get("post_id") else res.get("status"), "story": top["headline"], "result": res}
+
+    def run_format(self, fmt: str, now: float) -> Dict[str, Any]:
+        cap = self._cap_reached(fmt, now)
+        if cap:
+            return {"status": "capped", "reason": cap}
+        if fmt == "story" and os.getenv("STORY_MODE", "daily_brief").strip().lower() == "daily_brief":
+            return self.run_story_brief(now)
+        if _env_true("ENABLE_BRAIN"):
+            from src import brain
+
+            slot = brain.next_slot_for(fmt, now)
+            if slot:
+                logger.info("[Scheduler] %s from brain plan: %s (angle: %s)",
+                            fmt, slot["story"]["headline"], slot.get("angle") or "-")
+                res = self._run_cycle(fmt, now, candidates=[brain.candidate_from_slot(slot)])
+                brain.complete_slot(slot["index"], res)
+                return {**res, "planned": True}
+            if brain.load_plan(now) is not None:
+                # The editor has a current plan with nothing for this format: publishing less
+                # beats filling the slot with weak stories. (Breaking news still uses the radar lane.)
+                return {"status": "editor_skipped", "reason": f"no {fmt} worth publishing in the current plan"}
+        return self._run_cycle(fmt, now)
+
+    def run_story_brief(self, now: float) -> Dict[str, Any]:
+        """One 5-8 frame Story brief per day, posted once enough of today's news is out."""
+        day = SchedulerState._day(now)
+        if self.state.data.get("story_brief_day") == day:
+            return {"status": "done_today"}
+        earliest = _env_int("STORY_BRIEF_EARLIEST_HOUR_UTC", 15)
+        if datetime.fromtimestamp(now, tz=timezone.utc).hour < earliest:
+            return {"status": "waiting", "reason": f"brief posts after {earliest}:00 UTC"}
+        from src import story_brief
+
+        res = story_brief.run_daily_brief(now)
+        if res.get("post_id"):
+            self.state.data["story_brief_day"] = day
+            self.state.bump("story", now)
+        return res
+
+    @staticmethod
+    def run_plan(now: float) -> Dict[str, Any]:
+        if not _env_true("ENABLE_BRAIN"):
+            return {"status": "disabled"}
+        from src import brain
+
+        plan = brain.make_plan(now)
+        return {"status": plan["mode"], "slots": len(plan["slots"]), "rejected": len(plan["rejected"])}
+
+    @staticmethod
+    def run_review() -> Dict[str, Any]:
+        from src import kpi
+
+        return kpi.weekly_review(send_telegram=_env_true("REVIEW_SEND_TELEGRAM"))
+
+    @staticmethod
+    def run_engage() -> Dict[str, Any]:
+        from src import community_engine, telegram_reply_gate
+
+        ingest = community_engine.ingest_and_queue_comments(allow_simulated=False)
+        cards = telegram_reply_gate.send_pending_reply_cards()
+        return {"ingest": ingest, "cards_count": len(cards or [])}
+
+    @staticmethod
+    def run_insights() -> Dict[str, Any]:
+        from src import insights_collector, r2_storage, repair_engine
+
+        return {
+            "insights": insights_collector.collect_recent_insights(),
+            "repair": repair_engine.run_repair_cycle(),
+            "cloud_sync": r2_storage.sync_state_to_cloud(),
+        }
+
+    # -- tick --------------------------------------------------------------
+    def tick(self, now: Optional[float] = None) -> Dict[str, Any]:
+        now = now if now is not None else time.time()
+        iv = intervals()
+        outcome: Dict[str, Any] = {}
+
+        def due(job: str) -> bool:
+            last = self.state.last(job)
+            return last is None or now - last >= iv[job]
+
+        def guarded(job: str, fn) -> None:
+            try:
+                outcome[job] = fn()
+            except Exception as exc:  # isolate every job
+                logger.exception("[Scheduler] %s job failed: %s", job, exc)
+                outcome[job] = {"status": "error", "error": str(exc)}
+            finally:
+                self.state.mark(job, now)
+                self.state.save()
+
+        # 0. Editor-in-chief plans the next hours before anything is published.
+        if due("plan"):
+            guarded("plan", lambda: self.run_plan(now))
+
+        # 1. Breaking-news fast lane first: speed matters most.
+        if due("radar"):
+            guarded("radar", lambda: self.run_radar(now))
+
+        # 2. Regular formats with chrono peak gating.
+        for fmt in FORMATS:
+            allowed, reason = chrono_gate_allows(fmt, now, self.state.last(fmt), iv[fmt] // 60)
+            if allowed:
+                guarded(fmt, lambda f=fmt: self.run_format(f, now))
+            elif reason.startswith("deferred_until_"):
+                outcome[fmt] = {"status": "deferred", "reason": reason}
+
+        # 3. Community + insights.
+        if due("engage"):
+            guarded("engage", self.run_engage)
+        if due("insights"):
+            guarded("insights", self.run_insights)
+        if due("review"):
+            guarded("review", self.run_review)
+
+        self.status["last_tick"] = now
+        return outcome
+
+    def stagger_first_run(self, now: Optional[float] = None) -> None:
+        """On a brand-new state file, spread the first runs out instead of firing everything at boot."""
+        now = now if now is not None else time.time()
+        iv = intervals()
+        offsets = {"plan": 20, "radar": 30, "story": 60, "reel": 180, "post": 300, "engage": 120,
+                   "insights": 600, "review": 3600}
+        changed = False
+        for job, off in offsets.items():
+            if self.state.last(job) is None:
+                self.state.mark(job, now - iv[job] + off)
+                changed = True
+        if changed:
+            self.state.save()
+
+
+# ---------------------------------------------------------------------------
+# Process entry points
+# ---------------------------------------------------------------------------
+
+class SchedulerAlreadyRunning(RuntimeError):
+    pass
+
+
+_instance_lock_file = None
+_bg_thread: Optional[threading.Thread] = None
+_stop = threading.Event()
+SCHEDULER: Optional[Scheduler] = None
+
+
+def acquire_instance_lock(path: Path = INSTANCE_LOCK_PATH):
+    """Exclusive, non-blocking lock held for the process lifetime. One scheduler per machine."""
+    global _instance_lock_file
+    if _instance_lock_file is not None and not _instance_lock_file.closed:
+        return _instance_lock_file  # this process already owns the scheduler lock
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError) as exc:
+        fh.close()
+        raise SchedulerAlreadyRunning(f"another scheduler holds {path}") from exc
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    _instance_lock_file = fh
+    return fh
+
+
+def run_forever(tick_seconds: float = 10.0) -> None:
+    """Blocking scheduler loop for CLI / launchd. Exits if another scheduler is running."""
+    global SCHEDULER
+    acquire_instance_lock()
+    SCHEDULER = Scheduler()
+    SCHEDULER.stagger_first_run()
+    logger.info("[Scheduler] started (pid %s). Intervals: %s Caps: %s", os.getpid(), intervals(), daily_caps())
+    while not _stop.is_set():
+        SCHEDULER.tick()
+        _stop.wait(tick_seconds)
+
+
+def start_background(tick_seconds: float = 10.0) -> bool:
+    """Start the scheduler in a daemon thread (web server mode). Returns False if one already runs."""
+    global _bg_thread
+    if _bg_thread and _bg_thread.is_alive():
+        return True
+    try:
+        acquire_instance_lock()
+    except SchedulerAlreadyRunning as exc:
+        logger.warning("[Scheduler] not started in this process: %s", exc)
+        return False
+
+    def _loop():
+        global SCHEDULER
+        SCHEDULER = Scheduler()
+        SCHEDULER.stagger_first_run()
+        logger.info("[Scheduler] background thread started (pid %s).", os.getpid())
+        while not _stop.is_set():
+            SCHEDULER.tick()
+            _stop.wait(tick_seconds)
+
+    _stop.clear()
+    _bg_thread = threading.Thread(target=_loop, name="broadcaster-scheduler", daemon=True)
+    _bg_thread.start()
+    return True
+
+
+def stop() -> None:
+    _stop.set()
+
+
+def is_running() -> bool:
+    return bool(_bg_thread and _bg_thread.is_alive()) or SCHEDULER is not None

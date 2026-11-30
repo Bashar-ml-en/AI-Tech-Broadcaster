@@ -1,0 +1,21 @@
+{
+  "_doc": {
+    "weekly_views_target": "Total views across all platforms (latest real post_metrics snapshot per post+platform) for posts published in the 7-day window.",
+    "posts_per_week": "Target number of LIVE published posts per platform per week (drafts and simulations do not count). 'default' applies to platforms not listed.",
+    "min_engagement_rate": "Minimum acceptable overall engagement rate = (likes + comments + shares + saves) / views for the week, as a fraction (0.03 = 3%).",
+    "max_failure_rate": "Maximum acceptable share of platform dispatches that failed in the week (failures / (live + drafts + failures))."
+  },
+  "weekly_views_target": 25000,
+  "posts_per_week": {
+    "default": 14,
+    "facebook": 14,
+    "instagram": 14,
+    "threads": 14,
+    "tiktok": 7,
+    "x": 14,
+    "youtube": 7,
+    "telegram": 14
+  },
+  "min_engagement_rate": 0.03,
+  "max_failure_rate": 0.1
+}

@@ -39,3 +39,17 @@ storage/staging/*.aac
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Runtime state (scheduler, TikTok cooldown, render QA frames)
+storage/scheduler_state.json
+storage/tiktok_cooldown.json
+storage/staging/
+storage/youtube_cooldown.json
+storage/brain_plan.json
+storage/experiment_policy.json
+storage/reports/
+
+# Secret-bearing env backups
+config/.env.*
+!config/.env.example
+storage/llm_quota.json

@@ -5,10 +5,50 @@ Shared type definitions for autonomous publishing across Meta, Threads, TikTok, 
 
 from typing import TypedDict, Literal, Optional, List, Dict, Any
 
-# Platform publishing status states
-Status = Literal["published", "simulated", "skipped", "failed"]
-OverallStatus = Literal["published", "partial", "simulated", "failed", "blocked"]
-PlatformName = Literal["facebook", "instagram", "threads", "tiktok", "telegram", "x"]
+# Platform publishing status states.
+# "draft" = content was delivered somewhere the creator must still act on (e.g. TikTok
+# Creator Inbox). It is NOT live, has no public permalink, and must never be counted
+# as published or have insights collected for it.
+Status = Literal["published", "draft", "simulated", "skipped", "failed"]
+OverallStatus = Literal["published", "partial", "draft", "simulated", "failed", "blocked"]
+
+STATUS_PUBLISHED = "published"
+STATUS_DRAFT = "draft"
+STATUS_SIMULATED = "simulated"
+STATUS_SKIPPED = "skipped"
+STATUS_FAILED = "failed"
+
+# Legacy rows (before STATUS_DRAFT existed) recorded TikTok inbox drafts as
+# status="published" with one of these notes.
+_LEGACY_DRAFT_NOTE_PREFIXES = ("inbox_draft",)
+
+
+def is_draft_result(entry: Optional[Dict[str, Any]]) -> bool:
+    """True when a platform result is a draft (new STATUS_DRAFT or legacy inbox-draft note)."""
+    if not isinstance(entry, dict):
+        return False
+    status = str(entry.get("status") or "").strip().lower()
+    if status == STATUS_DRAFT:
+        return True
+    note = str(entry.get("note") or "").strip().lower()
+    if status in (STATUS_PUBLISHED, STATUS_SKIPPED) and note.startswith(_LEGACY_DRAFT_NOTE_PREFIXES):
+        return True
+    return status == STATUS_SKIPPED and note == "already_drafted"
+
+
+def is_live_published_result(entry: Optional[Dict[str, Any]]) -> bool:
+    """True only for genuinely live-published platform results (drafts/simulations excluded)."""
+    if not isinstance(entry, dict) or is_draft_result(entry):
+        return False
+    status = str(entry.get("status") or "").strip().lower()
+    note = str(entry.get("note") or "").strip().lower()
+    mode = str(entry.get("mode") or "live").strip().lower()
+    if mode == "simulated":
+        return False
+    return status == STATUS_PUBLISHED or (status == STATUS_SKIPPED and note == "already_published")
+
+
+PlatformName = Literal["facebook", "instagram", "threads", "tiktok", "telegram", "x", "youtube"]
 
 
 class MediaRef(TypedDict, total=False):
@@ -28,6 +68,9 @@ class PlatformResult(TypedDict, total=False):
     status: Status
     mode: Literal["live", "simulated"]
     remote_id: Optional[str]
+    # Platform-native public content id when known (e.g. TikTok video id, distinct
+    # from the publish_id stored in remote_id). Used for insights lookups.
+    video_id: Optional[str]
     permalink: Optional[str]
     error_code: Optional[str]
     error_message: Optional[str]
@@ -35,6 +78,8 @@ class PlatformResult(TypedDict, total=False):
     latency_ms: int
     note: Optional[str]
     request_preview: Optional[Dict[str, Any]]
+    # Correlation id of the run/cycle that produced this result (src/runlog.py).
+    run_id: Optional[str]
 
 
 class DispatchResult(TypedDict):

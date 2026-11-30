@@ -1,9 +1,8 @@
 """
-AutoProdcaster - Photorealistic AI Video Presenter Engine
-Integrates free AI video generation & authentic archival keynote splicing:
-1. Tier 1: Authentic Archival Keynote Video Looping (Real 4K footage of CEO on stage)
-2. Tier 2: EchoMimic / LivePortrait Audio-Driven Neural Video Diffusion (Hugging Face Spaces API)
-3. Tier 3: Local Full-Body Keynote Compositor with Active Arm Gesturing & Viseme Articulation (Zero-Downtime Fallback)
+AutoProdcaster - Faceless AI news reel engine.
+1. Multi-scene storyboard with optional FreeVideo (abstract b-roll only), stock or procedural b-roll
+2. Local faceless brand-anchor renderer (fallback)
+POLICY: no archival CEO footage, no photo animation, no lip-synced talking heads.
 """
 
 import os
@@ -18,6 +17,8 @@ from typing import Dict, Any, Optional
 
 import imageio_ffmpeg
 from gradio_client import Client, handle_file
+
+from src.video_synthesizer import FINAL_AAC_ARGS, FINAL_X264_ARGS, INTERMEDIATE_X264_ARGS
 
 logger = logging.getLogger("ai_video_engine")
 if not logger.handlers:
@@ -52,102 +53,115 @@ def _get_audio_duration(audio_path: Path) -> float:
     return 15.0
 
 
-async def _generate_echomimic_video(
-    image_path: Path,
-    audio_path: Path,
-    output_path: Path,
-    space_name: str = ECHOMIMIC_DEFAULT_SPACE,
-    timeout_sec: float = 90.0
-) -> bool:
-    """
-    Call EchoMimic Hugging Face Space to generate an audio-synchronized photorealistic video.
-    """
-    logger.info("Attempting EchoMimic audio-driven neural video diffusion via Space '%s'...", space_name)
-
-    def _sync_echomimic():
-        client = Client(space_name, token=HF_TOKEN, verbose=False)
-        result = client.predict(
-            uploaded_img=handle_file(str(image_path)),
-            uploaded_audio=handle_file(str(audio_path)),
-            width=512,
-            height=512,
-            length=1200,
-            seed=420,
-            facemask_dilation_ratio=0.1,
-            facecrop_dilation_ratio=0.5,
-            context_frames=12,
-            context_overlap=3,
-            cfg=2.5,
-            steps=25,
-            sample_rate=16000,
-            fps=24,
-            device="cuda",
-            api_name="/generate_video"
-        )
-        return result
-
-    try:
-        loop = asyncio.get_running_loop()
-        res_video = await asyncio.wait_for(loop.run_in_executor(None, _sync_echomimic), timeout=timeout_sec)
-        if res_video and Path(res_video).exists() and Path(res_video).stat().st_size > 5000:
-            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-            # Transcode to 1080x1920 30fps vertical format
-            cmd = [
-                ffmpeg_exe, "-y",
-                "-i", str(res_video),
-                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-                "-r", "30",
-                "-c:v", "libx264",
-                "-pix_fmt", "yuv420p",
-                "-b:v", "4500k",
-                str(output_path)
-            ]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-            logger.info("EchoMimic neural video successfully generated: %s (%d bytes)", output_path.name, output_path.stat().st_size)
-            return True
-    except asyncio.TimeoutError:
-        logger.warning("EchoMimic Hugging Face Space timed out after %ds (queue busy)", timeout_sec)
-    except Exception as e:
-        logger.warning("EchoMimic video generation failed: %s", e)
-
-    return False
-
-
-def _render_archival_loop_video(
-    video_loop_path: Path,
-    audio_path: Path,
-    output_path: Path
-) -> bool:
-    """
-    Loop real archival 4K/HD keynote footage of the CEO walking/talking on stage
-    for the exact duration of the audio, and mux with the cloned speech track.
-    """
+def _transcode_to_broll(source_video: Path, output_path: Path, duration: float = 6.0) -> bool:
+    """Format a remote video clip to 1080x1920 30fps yuv420p silent B-roll for concat."""
+    if not source_video.exists() or source_video.stat().st_size == 0:
+        return False
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    duration = _get_audio_duration(audio_path)
-    logger.info("Muxing real archival keynote footage for %s (%.1fs duration)...", video_loop_path.name, duration)
-
     cmd = [
         ffmpeg_exe, "-y",
-        "-stream_loop", "-1",
-        "-i", str(video_loop_path),
-        "-i", str(audio_path),
+        "-i", str(source_video),
         "-t", f"{duration:.2f}",
-        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-        "-c:v", "libx264",
-        "-pix_fmt", "yuv420p",
-        "-b:v", "4500k",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        str(output_path)
+        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30",
+        "-an",
+        *INTERMEDIATE_X264_ARGS,
+        str(output_path),
     ]
     try:
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        if output_path.exists() and output_path.stat().st_size > 10000:
-            logger.info("Archival keynote video successfully rendered: %s", output_path.name)
-            return True
-    except Exception as e:
-        logger.warning("Archival keynote video rendering failed: %s", e)
-    return False
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 1000
+    except Exception as exc:
+        logger.warning("Failed to transcode remote B-roll %s: %s", source_video.name, exc)
+        return False
+
+
+def _render_source_image_broll(
+    hero,
+    credit: str,
+    theme: Dict[str, Any],
+    output_path: Path,
+    duration: float = 6.0,
+    fps: int = 30,
+    width: int = 1080,
+    height: int = 1920,
+    caption: str = "",
+) -> bool:
+    """
+    Scene-2 b-roll from the official announcement image: blurred backdrop, a sharp
+    card with a slow push-in, a "FROM THE ANNOUNCEMENT" tag and an "Image: <lab>" credit.
+    Real product/UI art from the lab instead of stock or procedural footage.
+    """
+    try:
+        import numpy as np
+        from PIL import Image, ImageDraw
+        from src.source_visuals import blurred_backdrop, cover_fit, rounded_mask
+        from src.video_synthesizer import get_font
+
+        from src.video_synthesizer import (REEL_SAFE_X0, REEL_SAFE_X1, REEL_SAFE_Y0, REEL_SAFE_Y1,
+                                           wrap_text)
+        bg = blurred_backdrop(hero, (width, height), darken=0.40, tint=theme["bg_gradient_top"], tint_alpha=0.40)
+        sx0, sx1 = int(REEL_SAFE_X0 * width / 1080), int(REEL_SAFE_X1 * width / 1080)
+        sy0, sy1 = int(REEL_SAFE_Y0 * height / 1920), int(REEL_SAFE_Y1 * height / 1920)
+        card_w = sx1 - sx0
+        cap_f = get_font(56, bold=True)
+        cap_lines = wrap_text(caption, cap_f, card_w, ImageDraw.Draw(Image.new("RGB", (8, 8))))[:3] if caption else []
+        cap_h = (60 + 72 * len(cap_lines)) if cap_lines else 0
+        hw, hh = hero.size
+        # tag (110 px above the card) + card + caption all inside the y safe zone
+        max_card_h = (sy1 - sy0) - 120 - cap_h
+        card_h = int(max(360, min(max_card_h, card_w * hh / float(max(1, hw)))))
+        big = cover_fit(hero, (int(card_w * 1.06), int(card_h * 1.06)))
+        mask = rounded_mask((card_w, card_h), 28)
+        x0 = sx0
+        y0 = sy0 + 120 + max(0, ((sy1 - sy0) - 120 - card_h - cap_h) // 2)
+        accent = theme["accent_rgb"]
+
+        static = bg.copy()
+        d = ImageDraw.Draw(static)
+        d.rounded_rectangle([(x0 + 8, y0 + 14), (x0 + card_w + 8, y0 + card_h + 14)], radius=28, fill=(0, 0, 0))
+        tag_f = get_font(34, bold=True)
+        tag = "FROM THE ANNOUNCEMENT"
+        tb = d.textbbox((0, 0), tag, font=tag_f)
+        d.rounded_rectangle([(x0, y0 - 110), (x0 + tb[2] - tb[0] + 56, y0 - 40)], radius=16, fill=(10, 14, 24),
+                            outline=accent, width=3)
+        d.text((x0 + 28, y0 - 92 - tb[1]), tag, fill=accent, font=tag_f)
+        if cap_lines:
+            cy = y0 + card_h + 60
+            for line in cap_lines:
+                d.text((x0 + 3, cy + 3), line, fill=(0, 0, 0), font=cap_f)
+                d.text((x0, cy), line, fill=(248, 250, 252), font=cap_f)
+                cy += 72
+
+        n = max(1, int(duration * fps))
+        writer = imageio_ffmpeg.write_frames(
+            str(output_path), (width, height), fps=fps, codec="libx264", quality=None, macro_block_size=1,
+            output_params=[a for a in INTERMEDIATE_X264_ARGS if a not in ("-c:v", "libx264", "-pix_fmt", "yuv420p")],
+            ffmpeg_log_level="error",
+        )
+        writer.send(None)
+        cred_f = get_font(28, bold=True)
+        for i in range(n):
+            f = i / float(max(1, n - 1))
+            zoom = 1.06 - 0.06 * f  # slow push-in (never crops more than 6%)
+            cw, ch = int(card_w * zoom), int(card_h * zoom)
+            ox = (big.width - cw) // 2
+            oy = (big.height - ch) // 2
+            crop = big.crop((ox, oy, ox + cw, oy + ch)).resize((card_w, card_h), Image.Resampling.BILINEAR)
+            frame = static.copy()
+            frame.paste(crop, (x0, y0), mask)
+            fd = ImageDraw.Draw(frame)
+            fd.rounded_rectangle([(x0, y0), (x0 + card_w - 1, y0 + card_h - 1)], radius=28, outline=accent, width=4)
+            if credit:
+                cb = fd.textbbox((0, 0), credit, font=cred_f)
+                cx1, cy1 = x0 + card_w - 24, y0 + card_h - 24
+                fd.rounded_rectangle([(cx1 - (cb[2] - cb[0]) - 36, cy1 - 52), (cx1, cy1)], radius=12, fill=(10, 14, 24))
+                fd.text((cx1 - (cb[2] - cb[0]) - 18, cy1 - 40 - cb[1]), credit, fill=(235, 240, 248), font=cred_f)
+            writer.send(np.asarray(frame))
+        writer.close()
+        return output_path.exists() and output_path.stat().st_size > 1000
+    except Exception as exc:
+        logger.warning("Source-image b-roll failed: %s", exc)
+        return False
 
 
 def _render_multi_scene_reel(
@@ -159,7 +173,7 @@ def _render_multi_scene_reel(
     """
     Renders a dynamic, multi-scene vertical reel obeying the 3-Second Retention Rule:
     - Scene 1 (0.0s - 3.5s): Dramatic Hook Scene with Keynote Presenter & Push-In.
-    - Scene 2 (3.5s - 9.5s): Real High-Def B-Roll Cutaway (Pexels / Tech Procedural).
+    - Scene 2 (3.5s - 9.5s): High-Def B-Roll Cutaway (Optional Remote FreeVideo -> Pexels -> Tech Procedural).
     - Scene 3 (9.5s - End): Technical Architecture & Call-to-Action Return.
     """
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -178,6 +192,8 @@ def _render_multi_scene_reel(
 
     # 1. Render the base presenter track for the full duration
     base_presenter_path = staging_dir / f"temp_base_presenter_{timestamp}.mp4"
+    broll_clip_path = staging_dir / f"temp_broll_scene2_{timestamp}.mp4"
+    fv_broll_raw = staging_dir / f"temp_fv_broll_{timestamp}.mp4"
     try:
         render_motion_video(
             directive=brief,
@@ -185,15 +201,50 @@ def _render_multi_scene_reel(
             output_video_path=base_presenter_path,
             fps=30,
             persona=persona,
-            spoken_script=brief.get("hook_narration", "") + " " + body
+            spoken_script=brief.get("hook_narration", "") + " " + body,
+            final_encode=False,
         )
         if not base_presenter_path.exists() or base_presenter_path.stat().st_size < 10000:
             return False
 
-        # 2. Extract B-roll clip for Scene 2 (6.0s duration)
-        broll_clip_path = staging_dir / f"temp_broll_scene2_{timestamp}.mp4"
+        # 2. Extract B-roll clip for Scene 2 (6.0s duration):
+        #    Try optional remote FreeVideo ONLY when configured; otherwise use Pexels/Procedural.
         keywords = extract_broll_keywords(f"{headline} {body}")
-        get_or_create_broll_clip(theme=style, keywords=keywords, output_path=broll_clip_path, duration=6.0)
+        broll_ready = False
+        # Preferred: the official announcement image (product/UI art from the lab itself).
+        try:
+            from src.source_visuals import load_source_visual
+            from src.style_rotator import get_style_theme
+            hero, credit = load_source_visual(brief)
+            if hero is not None:
+                broll_ready = _render_source_image_broll(hero, credit, get_style_theme(style), broll_clip_path,
+                                                         duration=6.0, caption=headline)
+                if broll_ready:
+                    logger.info("Scene-2 b-roll from official announcement image (%s)", credit)
+        except Exception as src_err:
+            logger.warning("Source-image b-roll unavailable: %s", src_err)
+        try:
+            from src import freevideo_client
+            if not broll_ready and freevideo_client.is_configured():
+                broll_prompt = f"{headline}. Visual focus: {', '.join(keywords)} in {style} studio lighting"
+                logger.info("Attempting optional FreeVideo Scene-2 B-roll generation...")
+                if freevideo_client.generate_freevideo_clip(
+                    broll_prompt,
+                    fv_broll_raw,
+                    aspect="9:16",
+                    seconds=6,
+                ):
+                    if _transcode_to_broll(fv_broll_raw, broll_clip_path, duration=6.0):
+                        broll_ready = True
+                        logger.info("FreeVideo Scene-2 B-roll ready: %s", broll_clip_path.name)
+        except Exception as fv_broll_err:
+            logger.warning(
+                "Optional FreeVideo Scene-2 B-roll unavailable (%s); falling back to local/stock B-roll.",
+                fv_broll_err,
+            )
+
+        if not broll_ready:
+            get_or_create_broll_clip(theme=style, keywords=keywords, output_path=broll_clip_path, duration=6.0)
 
         if not broll_clip_path.exists() or broll_clip_path.stat().st_size < 1000:
             return False
@@ -218,12 +269,9 @@ def _render_multi_scene_reel(
             "-filter_complex", concat_filter,
             "-map", "[vout]",
             "-map", "2:a",
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-preset", "veryfast",
-            "-b:v", "4000k",
-            "-c:a", "aac",
-            "-b:a", "192k",
+            *FINAL_X264_ARGS,
+            "-r", "30",
+            *FINAL_AAC_ARGS,
             "-shortest",
             str(output_video_path)
         ]
@@ -235,10 +283,9 @@ def _render_multi_scene_reel(
     except Exception as e:
         logger.warning("Multi-scene reel rendering failed: %s", e)
     finally:
-        if base_presenter_path.exists():
-            base_presenter_path.unlink(missing_ok=True)
-        if 'broll_clip_path' in locals() and broll_clip_path.exists():
-            broll_clip_path.unlink(missing_ok=True)
+        base_presenter_path.unlink(missing_ok=True)
+        broll_clip_path.unlink(missing_ok=True)
+        fv_broll_raw.unlink(missing_ok=True)
 
     return False
 
@@ -251,18 +298,17 @@ async def generate_presenter_video(
     prefer_ai_diffusion: bool = True
 ) -> Path:
     """
-    Main entry point for generating the CEO Presenter Reel.
+    Main entry point for generating a faceless news reel.
     Cascades through:
-    1. Tier 1: Real Archival Keynote Video Footage (if available in storage/assets/personas/videos/)
-    2. Tier 2: SOTA Multi-Scene Dynamic Storyboard with Real B-Roll & Visual Themes
-    3. Tier 3: Audio-Driven Neural Video Diffusion via EchoMimic
-    4. Tier 4: Local FullBodyKeynotePresenter Classic Fallback
+    1. Multi-scene storyboard with b-roll and visual themes
+    2. Local faceless brand-anchor renderer (fallback)
+    No tier ever depicts, animates or voices a real person.
     """
     output_video_path.parent.mkdir(parents=True, exist_ok=True)
-    ceo_id = persona.get("id", "sundar_pichai")
+    ceo_id = persona.get("id", "default")
     headline = brief.get("title") or brief.get("headline") or ""
 
-    # Mix voiceover with trending background music
+    # Mix voiceover with trending background music (includes EBU R128 loudness mastering)
     from src.audio_music_engine import mix_voiceover_with_music
     balanced_audio = audio_path.with_name(f"balanced_{audio_path.stem}.mp3")
     try:
@@ -277,12 +323,8 @@ async def generate_presenter_video(
     except Exception as mix_err:
         logger.warning("Audio mix error: %s; using raw voiceover.", mix_err)
 
-    # Tier 1: Check for real archival video loop
-    archival_video = VIDEOS_DIR / f"{ceo_id}_keynote_loop.mp4"
-    if archival_video.exists() and archival_video.stat().st_size > 50000:
-        success = _render_archival_loop_video(archival_video, audio_path, output_video_path)
-        if success and output_video_path.exists() and output_video_path.stat().st_size > 10000:
-            return output_video_path
+    # Policy: no talking-head tiers (archival CEO loops, FreeVideo/EchoMimic photo animation).
+    # The brand never animates or depicts real people.
 
     # Tier 2: Multi-Scene Dynamic Storyboard (The 3-Second Retention Rule)
     try:
@@ -293,27 +335,8 @@ async def generate_presenter_video(
     except Exception as multi_err:
         logger.warning("Multi-scene reel rendering failed: %s; proceeding down cascade.", multi_err)
 
-    # Tier 3: Audio-Driven Neural Video Diffusion via EchoMimic
-    if prefer_ai_diffusion:
-        candidate_images = [
-            FULLBODY_DIR / f"{ceo_id}_stage_center.png",
-            FULLBODY_DIR / f"{ceo_id}_stage_center.jpg",
-            PERSONAS_DIR / f"{ceo_id}.png",
-            PERSONAS_DIR / persona.get("avatar_file", "sundar_pichai.png")
-        ]
-        source_image = next((p for p in candidate_images if p.exists() and p.stat().st_size > 2000), None)
-        if source_image:
-            success = await _generate_echomimic_video(
-                image_path=source_image,
-                audio_path=audio_path,
-                output_path=output_video_path,
-                timeout_sec=50.0
-            )
-            if success and output_video_path.exists() and output_video_path.stat().st_size > 10000:
-                return output_video_path
-
-    # Tier 4: Classic FullBodyKeynotePresenter Fallback
-    logger.info("Falling back to local FullBodyKeynotePresenter engine for %s...", ceo_id)
+    # Fallback: local faceless brand-anchor renderer
+    logger.info("Falling back to local brand-anchor renderer for %s...", ceo_id)
     from src.video_synthesizer import render_motion_video
     render_motion_video(
         directive=brief,

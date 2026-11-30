@@ -16,12 +16,14 @@ import re
 import sys
 import json
 import time
+import inspect
 import sqlite3
 import hashlib
 import logging
 import argparse
 import warnings
 from pathlib import Path
+from urllib.parse import urlparse
 from typing import Dict, Any, List, Optional
 import httpx
 import xml.etree.ElementTree as ET
@@ -63,6 +65,7 @@ from src.telegram_broadcaster import (
 )
 from src.persona_manager import detect_persona
 from src.repair_engine import get_active_learned_rules
+from src import agent_reach_client
 import asyncio
 
 if sys.platform == "win32":
@@ -85,9 +88,31 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
+try:  # tag every log line with the current run/cycle id for end-to-end tracing
+    from src import runlog
+    runlog.install()
+except Exception:
+    pass
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 DIRECTOR_MODEL = os.getenv("DIRECTOR_MODEL", "gemini-3.8-flash")
+
+from src import llm_client
+
+
+class ScriptUnavailable(RuntimeError):
+    """Raised when no grounded LLM script can be produced; the cycle must not publish."""
+
+# Appended to every scriptwriter prompt. Credibility is the product.
+NEWSROOM_INTEGRITY_RULES = """
+
+NEWSROOM INTEGRITY RULES (override everything above):
+- You are the Era of AI news desk. Report in the third person ("OpenAI released...").
+- NEVER speak as, quote as, or impersonate any real person (CEOs, founders, researchers).
+- NEVER greet as a company representative ("Hi everyone, X here at Y" is forbidden).
+- Every number you write must appear verbatim in CONTENT. Never invent benchmarks, percentages, or speedups.
+- No hype words the source does not support ("revolutionary", "breaks every benchmark", "SOTA") .
+"""
 STAGING_DIR = root_dir / "storage" / "staging"
 STAGING_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -215,11 +240,22 @@ def harvest_candidate_stories() -> List[Dict[str, Any]]:
     Returns prioritized candidate story metadata.
     """
     candidates = []
-    logger.info("Beginning harvest across Tier 1, 2, and 3 feeds...")
+    use_engine = os.getenv("ENABLE_SOURCE_ENGINE", "true").strip().lower() in ("true", "1", "yes", "on")
+    if use_engine:
+        logger.info("Beginning harvest via Lab Radar source engine (official lab channels)...")
+        try:
+            from src import source_engine
+            candidates = source_engine.harvest_candidates()
+        except Exception as engine_err:
+            logger.warning("Source engine failed (%s); falling back to legacy feeds.", engine_err)
+            candidates = []
+            use_engine = False
+    if not use_engine:
+        logger.info("Beginning harvest across Tier 1, 2, and 3 feeds...")
 
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AI-Tech-Broadcaster/2.0"}
 
-    for feed in FEED_SOURCES:
+    for feed in ([] if use_engine else FEED_SOURCES):
         try:
             with httpx.Client(timeout=15.0, follow_redirects=True) as client:
                 resp = client.get(feed["url"], headers=headers)
@@ -383,8 +419,63 @@ def harvest_candidate_stories() -> List[Dict[str, Any]]:
         except Exception as e:
             logger.debug("Failed harvesting %s: %s", feed["name"], e)
 
-    # Sort by Tier ascending (Tier 1 > Tier 2 > Tier 3)
-    candidates.sort(key=lambda x: x["tier"])
+    # Optional Tier-A GitHub AI breakthrough harvesting via Agent-Reach (zero browser, zero YouTube)
+    enable_reach = os.getenv("ENABLE_AGENT_REACH", "true").strip().lower() in ("true", "1", "yes", "on")
+    if enable_reach:
+        try:
+            if agent_reach_client.is_available():
+                seen_urls = {c.get("url") for c in candidates if c.get("url")}
+                gh_queries = (
+                    "LLM inference engine",
+                    "AI agent framework",
+                    "video generation AI model",
+                )
+                for query in gh_queries:
+                    repos = agent_reach_client.search_github_ai(query, limit=3)
+                    for item in repos:
+                        url = (item.get("url") or "").strip()
+                        title = (item.get("title") or "").strip()
+                        if not url or not title or url in seen_urls:
+                            continue
+                        host = (urlparse(url).hostname or "").lower()
+                        if "youtube.com" in host or host == "youtu.be":
+                            continue
+                        if host not in ("github.com", "www.github.com"):
+                            continue
+
+                        raw_meta = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+                        desc = (item.get("text") or raw_meta.get("description") or "").strip()
+                        stars = raw_meta.get("stargazers_count")
+                        lang = raw_meta.get("language")
+                        headline = (
+                            f"GitHub AI Breakthrough: {title} — {desc[:90]}"
+                            if desc
+                            else f"GitHub AI Breakthrough: {title}"
+                        )
+                        meta_bits = [
+                            bit
+                            for bit in (
+                                f"{stars:,} stars" if isinstance(stars, int) else None,
+                                lang if isinstance(lang, str) and lang else None,
+                            )
+                            if bit
+                        ]
+                        meta_suffix = f" ({', '.join(meta_bits)})" if meta_bits else ""
+                        summary = f"{desc or title}{meta_suffix}".strip()
+
+                        seen_urls.add(url)
+                        candidates.append({
+                            "tier": 2,
+                            "source_name": "Agent-Reach GitHub",
+                            "headline": headline,
+                            "url": url,
+                            "summary": summary[:600],
+                        })
+        except Exception as gh_err:
+            logger.debug("Optional Agent-Reach GitHub harvesting skipped: %s", gh_err)
+
+    # Engine signals carry a 0-100 score and rank first; legacy items keep tier order.
+    candidates.sort(key=lambda x: (0, -float(x["score"])) if "score" in x else (x["tier"], 0.0))
     logger.info("Harvested %d candidate stories from primary sources.", len(candidates))
     return candidates
 
@@ -498,21 +589,14 @@ Respond ONLY with a JSON object:
   "justification": "Verified architectural breakthrough with public developer tooling implications."
 }}
 """
-    if GEMINI_API_KEY and "YOUR_GEMINI" not in GEMINI_API_KEY:
-        try:
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{DIRECTOR_MODEL}:generateContent?key={GEMINI_API_KEY}"
-            payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.1, "response_mime_type": "application/json"}
-            }
-            with httpx.Client(timeout=25.0) as client:
-                res = client.post(endpoint, json=payload)
-                if res.status_code == 200:
-                    text_content = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    parsed = json.loads(text_content)
-                    return parsed
-        except Exception as e:
-            logger.warning("Gemini Curator call exception: %s. Using heuristic curator.", e)
+    try:
+        parsed = llm_client.generate_json(prompt, temperature=0.1, timeout=25.0, purpose="curator")
+        if isinstance(parsed.get("scores"), dict):
+            return parsed
+    except llm_client.LLMUnavailable:
+        pass
+    except llm_client.LLMError as e:
+        logger.warning("Curator LLM failed: %s. Using heuristic curator.", e)
 
     # Heuristic Fallback
     text_lower = f"{headline} {summary}".lower()
@@ -599,14 +683,14 @@ CONTENT:
 {raw_content[:4000]}
 
 STRICT RULES:
-1. Under 110 words total across all 6 fields.
+1. Under 110 words across the 6 text fields; key_points may add up to 200 more words.
 2. Tone: Senior Staff AI Architect writing for engineering teams and ML researchers.
 3. Focus deeply on internal architectural mechanics, system bottlenecks solved, memory/compute efficiency, and deployment specs.
 4. Title: Authoritative engineering title (e.g., "[Architecture] DeepSeek-R1 Latent Attention Mechanics" or "Technical Breakdown: Claude 3.7 Reasoning Graph").
 5. Core Hook: The scaling or memory bottleneck in previous systems that this breakthrough solves.
 6. Technical Mechanism: Concrete explanation of internal mechanics (e.g. KV cache, MoE routing, tensor parallelism, FP8 quantization).
 7. Engineering Implication: Serving footprint, VRAM requirements, or framework deployment.
-8. Benchmark: Concrete measured numbers or baseline deltas.
+8. Benchmark: Numbers copied exactly from CONTENT. If CONTENT has no numbers, state the capability without numbers.
 9. Forward Question: An architectural tradeoff question driving comments from software engineers.
 
 Respond with ONLY a valid JSON object matching this schema:
@@ -615,8 +699,10 @@ Respond with ONLY a valid JSON object matching this schema:
   "core_hook": "Architectural problem and thesis statement (1-2 sentences)",
   "technical_mechanism": "Internal mechanism and algorithmic leap (1-2 sentences)",
   "engineering_implication": "Serving footprint, VRAM requirements, and framework integration",
-  "benchmark_or_proof": "Measured benchmark delta or hardware throughput numbers",
-  "forward_question": "Architectural tradeoff question driving technical comments"
+  "benchmark_or_proof": "Measured numbers from CONTENT only, or concrete capability if none",
+  "forward_question": "Architectural tradeoff question driving technical comments",
+  "key_points": ["3-8 short points, ONE idea each (15-40 words), only facts from CONTENT, in reading order"],
+  "send_line": "One plain-language sentence: what this means for the viewer (something people forward to a friend)"
 }}
 """
     elif fmt in ["story", "stories"]:
@@ -634,7 +720,7 @@ STRICT RULES:
 4. Core Hook: Breaking signal sentence.
 5. Technical Mechanism: Single sentence takeaway on the mechanism.
 6. Engineering Implication: Immediate developer impact.
-7. Benchmark: Key metric or speedup.
+7. Benchmark: A metric copied exactly from CONTENT, or the key capability if no metric is published.
 8. Forward Question: An interactive A/B poll question (e.g. "Will you test this today? [A] Yes [B] No").
 
 Respond with ONLY a valid JSON object matching this schema:
@@ -643,8 +729,9 @@ Respond with ONLY a valid JSON object matching this schema:
   "core_hook": "Urgent 24-hour flash signal statement",
   "technical_mechanism": "Single sentence takeaway on the mechanism",
   "engineering_implication": "Immediate developer impact",
-  "benchmark_or_proof": "Key metric or speedup",
-  "forward_question": "Interactive A/B poll question"
+  "benchmark_or_proof": "Metric from CONTENT, or key capability if none",
+  "forward_question": "Interactive A/B poll question",
+  "send_line": "One plain-language sentence: what this means for the viewer"
 }}
 """
     else:  # reel / video / general
@@ -656,14 +743,14 @@ CONTENT:
 {raw_content[:4000]}
 
 STRICT RULES:
-1. STRICTLY under 85 words total across all 6 fields.
+1. 90-120 words total across the spoken fields (a 35-55 second video). Never exceed 130 words.
 2. Written for the ear: spoken-word pacing, urgent rhythm, zero throat-clearing (never say 'Today' or 'In this video').
 3. Sound-off hook: The first beat MUST be visual/text readable in 1.5 seconds.
-4. Title: High-energy, viral headline (e.g., "[Topic] Just Broke Every AI Benchmark").
+4. Title: High-energy headline that is literally true for this update (no exaggeration beyond CONTENT).
 5. Core Hook: 1.5s visual hook that immediately stops the scroll.
 6. Technical Mechanism: Spoken explanation of why this leap matters in plain, powerful developer terms.
 7. Engineering Implication: What developers can build or automate with this today.
-8. Benchmark: Shocking stat or speedup number.
+8. Benchmark: The most striking number that appears verbatim in CONTENT; if none exists, the most concrete capability claim.
 9. Forward Question: Polarizing question for short-form comment debates.
 
 Respond with ONLY a valid JSON object matching this schema:
@@ -672,135 +759,290 @@ Respond with ONLY a valid JSON object matching this schema:
   "core_hook": "Explosive 1.5s visual hook readable without sound",
   "technical_mechanism": "Spoken-word punchy explanation of the breakthrough",
   "engineering_implication": "What this immediately changes for software developers today",
-  "benchmark_or_proof": "Shocking benchmark stat or speedup metric",
-  "forward_question": "Polarizing short-form comment debate question"
+  "benchmark_or_proof": "Benchmark stat copied from CONTENT, or concrete capability if none",
+  "forward_question": "Polarizing short-form comment debate question",
+  "send_line": "One quotable plain-language verdict: what this means for the viewer (spoken near the end)"
 }}
 """
+    editorial_angle = str(candidate.get("editorial_angle") or "").strip()
+    if editorial_angle:
+        prompt += (f"\n\nEDITORIAL ANGLE (from the editor-in-chief; emphasise this, using ONLY facts in CONTENT):\n"
+                   f"{editorial_angle}\n")
+
     learned_directives = get_active_learned_rules()
     if learned_directives:
-        rules_text = "\n".join(f"- {d}" for d in learned_directives[:4])
+        rules_text = "\n".join(f"- {d}" for d in learned_directives)  # already ranked & capped
         prompt += f"\n\nLEARNED AUDIENCE REACH DIRECTIVES (Avoid past drop-off mistakes):\n{rules_text}\n"
 
-    # Detect company CEO persona from raw headline & URL so the script is spoken in first person by the CEO
+    # Newsroom voice: the brand reports ON the labs; it never speaks AS a real person.
     from src.persona_manager import detect_persona
     persona = detect_persona(headline, candidate.get("url", ""))
-    ceo_name = persona.get("name", "Sundar Pichai")
-    ceo_title = persona.get("title", "CEO, Google & Alphabet")
-    company_name = persona.get("lab", "Google")
-    ceo_greeting = persona.get("intro_greeting", f"Hi everyone, {ceo_name} here at {company_name}.")
+    company_name = persona.get("lab", "the lab")
+    prompt += NEWSROOM_INTEGRITY_RULES
 
-    ceo_prompt = (
-        f"You are {ceo_name} ({ceo_title}). You are speaking directly to developers and viewers on camera in first person "
-        f"('{ceo_greeting} Today we are announcing...').\n"
-        f"Write a punchy, authentic, conversational first-person keynote script for this update:\n"
-        f"Headline: {headline}\n"
-        f"Details: {raw_content[:1200]}\n\n"
-        f"STRICT RULES:\n"
-        f"1. Speak in first person as {ceo_name} ('I', 'we at {company_name}', 'our engineering team').\n"
-        f"2. NEVER use generic filler like 'Stop writing single-pass prompts' or 'Shuts Down Legacy Benchmarks'.\n"
-        f"3. Explain clearly what the update is, how it works, and why it matters.\n"
-        f"Respond with ONLY valid JSON matching:\n"
-        f'{{"title": "Clean 6-10 word headline", "core_hook": "First-person opening sentence by {ceo_name}", '
-        f'"technical_mechanism": "First-person explanation of how our architecture works", '
-        f'"engineering_implication": "What developers and users can do with this today", '
-        f'"benchmark_or_proof": "Specific metric or capability from the update", '
-        f'"forward_question": "Engaging question from {ceo_name} to the audience"}}'
-    )
+    script_keys = ("title", "core_hook", "technical_mechanism", "engineering_implication",
+                   "benchmark_or_proof", "forward_question")
+    try:
+        script = llm_client.generate_json(
+            prompt,
+            system="You are the Era of AI news desk. You report on AI labs in the third person. Output strictly valid JSON.",
+            temperature=0.25,
+            thinking_budget=int(os.getenv("GEMINI_THINKING_BUDGET", "2048") or 0),
+            required_keys=script_keys,
+            purpose=f"scriptwriter:{fmt}",
+        )
+        from src import hook_engine
+        return hook_engine.improve_hook(script, raw_content, fmt="carousel" if fmt in ("post", "posts", "carousel") else fmt)
+    except (llm_client.LLMUnavailable, llm_client.LLMError) as e:
+        if not llm_client.allow_template_fallback():
+            # Fail closed: no LLM-grounded script means nothing gets published.
+            raise ScriptUnavailable(str(e)) from e
+        logger.warning("Scriptwriter LLM unavailable (%s); ALLOW_TEMPLATE_SCRIPTS=true so using extractive template.", e)
 
-    if GEMINI_API_KEY and "YOUR_GEMINI" not in GEMINI_API_KEY:
-        try:
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{DIRECTOR_MODEL}:generateContent?key={GEMINI_API_KEY}"
-            gen_cfg = {
-                "temperature": 0.25,
-                "response_mime_type": "application/json"
-            }
-            budget = int(os.getenv("GEMINI_THINKING_BUDGET", "2048"))
-            if budget > 0:
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
-
-            payload = {
-                "contents": [{"parts": [{"text": ceo_prompt}]}],
-                "generationConfig": gen_cfg
-            }
-            with httpx.Client(timeout=45.0) as client:
-                res = client.post(endpoint, json=payload)
-                if res.status_code == 200:
-                    text_content = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    parsed = json.loads(text_content)
-                    return parsed
-        except Exception as e:
-            logger.warning("Gemini Scriptwriter call exception: %s. Trying zero-key LLM endpoint.", e)
-
-    # Tier 2: Free Zero-Key Live LLM Executive Scriptwriter (Pollinations OpenAI-compatible endpoint)
-    if "PYTEST_CURRENT_TEST" not in os.environ:
-        try:
-            with httpx.Client(timeout=20.0) as client:
-                llm_res = client.post(
-                    "https://text.pollinations.ai/openai",
-                    json={
-                        "model": "openai",
-                        "response_format": {"type": "json_object"},
-                        "messages": [
-                            {"role": "system", "content": f"You are {ceo_name}, {ceo_title}. Output strictly valid JSON."},
-                            {"role": "user", "content": ceo_prompt},
-                        ],
-                    },
-                )
-                if llm_res.status_code == 200:
-                    content_str = llm_res.json()["choices"][0]["message"]["content"].strip()
-                    if content_str.startswith("```"):
-                        content_str = re.sub(r"^```(?:json)?\s*|\s*```$", "", content_str, flags=re.DOTALL)
-                    parsed = json.loads(content_str)
-                    if isinstance(parsed, dict) and parsed.get("title") and parsed.get("core_hook"):
-                        return parsed
-        except Exception as e:
-            logger.debug("Zero-key LLM scriptwriter fallback: %s", e)
-
-    # Tier 3: Grounded First-Person Executive Script extracted from actual article sentences (zero boilerplate)
+    # Tier 3: Grounded newsroom script built only from the article's own sentences.
     clean_title = " ".join(headline.split()[:10]).rstrip(".,;:")
     sentences = [
         s.strip()
         for s in re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", raw_content or ""))
         if len(s.strip()) > 35 and not s.strip().lower().startswith("http")
     ]
-    s1 = sentences[0] if len(sentences) > 0 else f"At {company_name}, we are advancing {clean_title} with new production capabilities."
-    s2 = sentences[1] if len(sentences) > 1 else f"Our engineering team designed this release to deliver faster reasoning, lower latency, and higher reliability for developers."
-    metric_match = re.search(r"\b(\d+(?:\.\d+)?%\s*(?:accuracy|improvement|reduction|latency|gain|speedup|throughput)?)\b", raw_content or "", re.IGNORECASE)
-    proof_text = f"Verified benchmark gain of {metric_match.group(1)} across production evaluations." if metric_match else f"Verified state-of-the-art performance across {company_name} production evaluations."
+    s1 = sentences[0] if len(sentences) > 0 else f"{company_name} has published an update: {clean_title}."
+    s2 = sentences[1] if len(sentences) > 1 else "Full technical details are in the official announcement."
+    metric_match = re.search(r"\b(\d+(?:\.\d+)?%\s*(?:accuracy|improvement|reduction|latency|gain|speedup|throughput)?)", raw_content or "", re.IGNORECASE)
+    # Only quote a metric that literally appears in the source; never assert unverified SOTA claims.
+    proof_text = f"The announcement reports {metric_match.group(1).strip()}." if metric_match else "No benchmark numbers were published in the announcement."
 
     if fmt in ["post", "posts", "carousel"]:
-        return {
-            "title": clean_title,
-            "core_hook": f"{ceo_greeting} Today we are sharing our technical deep dive on {clean_title}.",
-            "technical_mechanism": s1,
-            "engineering_implication": s2,
-            "benchmark_or_proof": proof_text,
-            "forward_question": f"What will you build with {company_name}'s latest architecture?"
-        }
+        hook = f"{company_name} just published: {clean_title}. Here is how it works."
+        question = "Which part of this would you use first?"
     elif fmt in ["story", "stories"]:
-        return {
-            "title": clean_title,
-            "core_hook": f"{ceo_greeting} {clean_title} is officially live.",
-            "technical_mechanism": s1,
-            "engineering_implication": s2,
-            "benchmark_or_proof": proof_text,
-            "forward_question": f"Are you deploying this {company_name} update today?"
-        }
+        hook = f"New from {company_name}: {clean_title}."
+        question = "Will you try this? [A] Yes [B] Not yet"
     else:
-        return {
-            "title": clean_title,
-            "core_hook": f"{ceo_greeting} Today I want to walk you through {clean_title}.",
-            "technical_mechanism": s1,
-            "engineering_implication": s2,
-            "benchmark_or_proof": proof_text,
-            "forward_question": f"Let us know how you're using this new {company_name} release in your stack."
-        }
+        hook = f"{company_name} just shipped {clean_title}."
+        question = "Useful or overhyped? Tell us below."
+    return {
+        "title": clean_title,
+        "core_hook": hook,
+        "technical_mechanism": s1,
+        "engineering_implication": s2,
+        "benchmark_or_proof": proof_text,
+        "forward_question": question,
+    }
 
 
 produce_canonical_script = generate_canonical_script
 
 
-def route_format_briefs(canonical: Dict[str, Any], candidate: Dict[str, Any], format_target: str = "all") -> Dict[str, Any]:
+def curate_and_rank_stories(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Filter already-covered stories, score with Curator, and rank descending."""
+    curated: List[Dict[str, Any]] = []
+    for cand in candidates:
+        url = cand.get("url", "")
+        headline = cand.get("headline", "")
+        if is_already_covered(url, headline):
+            continue
+
+        scoring_res = score_story_curation(headline, cand.get("summary", ""), url)
+        scores = scoring_res.get("scores", {})
+        total_score = scores.get("total", 0)
+        logger.info(
+            "Curator Score for '%s': %s/40 (Qualifies: %s)",
+            headline[:50],
+            total_score,
+            scoring_res.get("qualifies", False),
+        )
+
+        if total_score >= 25 or scoring_res.get("qualifies", False):
+            enriched = dict(cand)
+            enriched["curation_scores"] = scores
+            enriched["curation_justification"] = scoring_res.get("justification", "")
+            curated.append(enriched)
+
+    curated.sort(
+        key=lambda c: float((c.get("curation_scores") or {}).get("total", 0)),
+        reverse=True,
+    )
+    return curated
+
+
+def _is_reach_error_page(text: str) -> bool:
+    """Detect obvious 404 or error interstitial pages returned by readers."""
+    snippet = (text or "")[:1500]
+    if re.search(r"(?m)^#+\s*404(?:\s|$)", snippet):
+        return True
+    if re.search(r"\b(?:404\s+not\s+found|page\s+not\s+found|error\s+404)\b", snippet, re.IGNORECASE):
+        return True
+    return False
+
+
+def fetch_story_content(cand: Dict[str, Any]) -> str:
+    """
+    Fetch primary story content for a candidate dict:
+    - Respects `ENABLE_AGENT_REACH` (default "true").
+    - Never invokes YouTube or browser channels.
+    - If URL is `github.com`, tries `agent_reach_client.read_github_repo(url)` first.
+    - Otherwise calls `tool_web_fetch(url)`; if fetched text is < 400 chars, empty,
+      or errors/blocks, upgrades automatically via `agent_reach_client.read_url(url)`.
+    """
+    raw = (cand.get("summary") or "").strip()
+    url = (cand.get("url") or "").strip()
+    if not url:
+        return raw
+
+    host = (urlparse(url).hostname or "").lower()
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be") or host.endswith(".youtube.com"):
+        logger.warning("Blocked YouTube URL in fetch_story_content: %s", url)
+        return raw
+
+    enable_reach = os.getenv("ENABLE_AGENT_REACH", "true").strip().lower() in ("true", "1", "yes", "on")
+    try:
+        reach_timeout = float(os.getenv("AGENT_REACH_TIMEOUT_SEC", "25"))
+    except ValueError:
+        reach_timeout = 25.0
+
+    is_github = host in ("github.com", "www.github.com")
+    if is_github and enable_reach:
+        try:
+            gh_item = agent_reach_client.read_github_repo(url, timeout=reach_timeout)
+            gh_text = (gh_item.get("text") or "").strip() if isinstance(gh_item, dict) else ""
+            if gh_text and not _is_reach_error_page(gh_text) and (len(gh_text) >= 50 or len(gh_text) > len(raw)):
+                return gh_text[:12000]
+        except Exception as gh_err:
+            logger.warning("Agent-Reach GitHub read failed for %s: %s. Falling back.", url, gh_err)
+
+    fetched_text = ""
+    fetch_failed = False
+    try:
+        fetch_res = tool_web_fetch(url)
+        if isinstance(fetch_res, dict):
+            fetched_text = (fetch_res.get("content") or "").strip()
+            status_code = fetch_res.get("status", 200)
+            fetch_failed = bool(fetch_res.get("error")) or (isinstance(status_code, int) and status_code >= 400)
+        else:
+            fetch_failed = True
+    except Exception as e:
+        fetch_failed = True
+        logger.warning("Web fetch failed for %s: %s. Trying fallback.", url, e)
+
+    if enable_reach and not is_github and (fetch_failed or not fetched_text or len(fetched_text) < 400):
+        try:
+            reach_item = agent_reach_client.read_url(url, timeout=reach_timeout)
+            reach_text = (reach_item.get("text") or "").strip() if isinstance(reach_item, dict) else ""
+            if reach_text and not _is_reach_error_page(reach_text) and (len(reach_text) > len(fetched_text) or len(reach_text) >= 200):
+                return reach_text[:12000]
+        except Exception as reach_err:
+            logger.warning("Agent-Reach web read failed for %s: %s. Using fallback.", url, reach_err)
+
+    if not fetch_failed and len(fetched_text) >= 200:
+        return fetched_text[:12000]
+    if not fetch_failed and fetched_text and len(fetched_text) > len(raw):
+        return fetched_text[:12000]
+    return raw
+
+
+def _resolve_render_style(
+    directive: Dict[str, Any],
+    format_type: str,
+    platform: str = "instagram",
+    record: bool = True,
+) -> str:
+    """Return existing `directive['style']` or pick one via `style_rotator`."""
+    existing = (directive.get("style") or "").strip().lower()
+    if existing:
+        directive["style"] = existing
+        return existing
+    try:
+        from src.style_rotator import pick_style
+        chosen = pick_style(
+            platform=platform,
+            format_type=format_type,
+            db_path=Path(DATABASE_PATH),
+            record=record,
+        )
+    except Exception as exc:
+        logger.debug("Style rotator fallback to keynote: %s", exc)
+        chosen = "keynote"
+    directive["style"] = chosen
+    return chosen
+
+
+def _render_deck_with_style(
+    render_fn,
+    directive: Dict[str, Any],
+    output_prefix: str,
+    style: str,
+) -> List[str]:
+    """Invoke deck renderer passing `style` when supported (keeps 2-arg mocks compatible)."""
+    directive["style"] = style
+    try:
+        sig = inspect.signature(render_fn)
+        accepts_style = any(
+            name == "style" or param.kind == inspect.Parameter.VAR_KEYWORD
+            for name, param in sig.parameters.items()
+        )
+    except (TypeError, ValueError):
+        accepts_style = False
+
+    if accepts_style:
+        return render_fn(directive, output_prefix, style=style)
+    return render_fn(directive, output_prefix)
+
+
+def _plan_deck(canonical: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
+    """Deck type, grounded key points, send line, layout family and CTA variant for a story."""
+    import hashlib
+    from src.grounding import ungrounded_numbers
+
+    grounded = [str(candidate.get("summary") or ""), str(candidate.get("headline") or ""),
+                *(str(canonical.get(k) or "") for k in ("title", "core_hook", "technical_mechanism",
+                                                          "engineering_implication", "benchmark_or_proof"))]
+
+    def ok(text: str) -> bool:
+        return bool(text and text.strip()) and not ungrounded_numbers(text, grounded)
+
+    raw_points = canonical.get("key_points") or []
+    if isinstance(raw_points, str):
+        raw_points = [raw_points]
+    points = [str(x).strip() for x in raw_points if isinstance(x, (str, int, float)) and ok(str(x))]
+    if not points:  # fall back to the grounded script fields
+        points = [x for x in (canonical.get("technical_mechanism"), canonical.get("engineering_implication"),
+                              canonical.get("benchmark_or_proof")) if x and ok(str(x))]
+    points = [p for i, p in enumerate(points) if p.lower() not in (q.lower() for q in points[:i])][:8]
+
+    send_line = str(canonical.get("send_line") or "").strip()
+    if not ok(send_line):
+        send_line = str(canonical.get("engineering_implication") or "").strip()
+
+    age = candidate.get("age_hours")
+    sig = str(candidate.get("signal_type") or "")
+    if sig in ("model_release", "product_launch") and (age is None or float(age) <= 6):
+        deck_type = "breaking"
+    elif candidate.get("is_roundup") or len(points) >= 8:
+        deck_type = "roundup"
+    else:
+        deck_type = "explainer"
+
+    seed = int(hashlib.sha1(str(canonical.get("title") or candidate.get("url") or "").encode()).hexdigest(), 16)
+    families = ["cards", "editorial", "data"]
+    layout = families[seed % 3]
+    cta = "send" if seed % 2 == 0 else "save"
+    try:  # let the bandit learn which layouts / CTAs grow the account (falls back to the hash)
+        from src import experiments
+        layout = experiments.choose_arm("layout_family", families, default=layout) or layout
+        cta = experiments.choose_arm("cta_variant", ["send", "save"], default=cta) or cta
+    except Exception:
+        pass
+    return {"deck_type": deck_type, "key_points": points, "send_line": send_line,
+            "layout_family": layout, "cta_variant": cta}
+
+
+def route_format_briefs(
+    canonical: Dict[str, Any],
+    candidate: Dict[str, Any],
+    format_target: str = "all",
+    style: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Agent Step 3: FORMAT ROUTER
     Produces format-tailored production briefs with distinct captions, angles, and hashtags:
@@ -815,7 +1057,8 @@ def route_format_briefs(canonical: Dict[str, Any], candidate: Dict[str, Any], fo
     proof = canonical.get("benchmark_or_proof", "")
     question = canonical.get("forward_question", "")
     url = candidate.get("url", "")
-    
+    explicit_style = (style or canonical.get("style") or candidate.get("style") or "").strip().lower() or None
+
     body_combined = f"{mechanism} {implication} {proof}"
     
     post_brief = {
@@ -824,6 +1067,9 @@ def route_format_briefs(canonical: Dict[str, Any], candidate: Dict[str, Any], fo
         "source_url": url,
         "hook_narration": hook,
         "body_narration": body_combined,
+        "technical_mechanism": mechanism,
+        "engineering_implication": implication,
+        "proof_text": proof,
         "call_to_action": question,
         "platform_captions": {
             "short_form": (
@@ -832,13 +1078,13 @@ def route_format_briefs(canonical: Dict[str, Any], candidate: Dict[str, Any], fo
                 f"💡 {hook}\n\n"
                 f"[•] **Architecture Leap:**\n{mechanism}\n\n"
                 f"[+] **Systems & Engineering:**\n{implication}\n\n"
-                f"[*] **Verified SOTA Metric:**\n{proof}\n\n"
+                f"[*] **By the numbers (from the source):**\n{proof}\n\n"
                 f"💬 **Engineering Debate:**\n{question}\n\n"
                 f"🔗 Source: {url}\n"
                 f"Join @Eraof_Ai on Telegram for daily deep AI engineering breakdowns.\n\n"
                 f"#AIArchitecture #DeepLearning #SystemDesign #SoftwareEngineering #MachineLearning #EraOfAI"
             ),
-            "microblog": f"{title}: {hook} SOTA: {proof}. Source: {url}"
+            "microblog": f"{title}: {hook} Source: {url}"
         }
     }
     
@@ -847,7 +1093,9 @@ def route_format_briefs(canonical: Dict[str, Any], candidate: Dict[str, Any], fo
         "title": title,
         "source_url": url,
         "hook_narration": hook,
-        "body_narration": f"{mechanism} {implication} In verified benchmark evaluations: {proof}.",
+        "body_narration": f"{mechanism} {implication}",
+        "on_screen_points": [mechanism, implication],
+        "proof_text": proof,
         "call_to_action": question,
         "platform_captions": {
             "short_form": (
@@ -855,7 +1103,9 @@ def route_format_briefs(canonical: Dict[str, Any], candidate: Dict[str, Any], fo
                 f"**{title}**\n\n"
                 f"⚡ {hook}\n\n"
                 f"🔥 {mechanism}\n"
-                f"🚀 SWE-bench & SOTA numbers: {proof}\n\n"
+                f"📊 {proof}\n\n"
+                f"🔗 Source: {url}\n"
+                f"AI-generated video. Facts from the official announcement.\n\n"
                 f"💬 {question}\n\n"
                 f"Follow @Eraof_Ai for 30-second AI developer breakthroughs daily!\n\n"
                 f"#AI #Reels #TechReels #Coding #AItools #Developers #EraOfAI #Shorts"
@@ -870,6 +1120,9 @@ def route_format_briefs(canonical: Dict[str, Any], candidate: Dict[str, Any], fo
         "source_url": url,
         "hook_narration": hook,
         "body_narration": f"{mechanism} {implication}",
+        "technical_mechanism": mechanism,
+        "engineering_implication": implication,
+        "proof_text": proof,
         "call_to_action": question,
         "platform_captions": {
             "short_form": (
@@ -884,7 +1137,41 @@ def route_format_briefs(canonical: Dict[str, Any], candidate: Dict[str, Any], fo
             "microblog": f"24H Story: {title}. Tap to vote."
         }
     }
-    
+
+    if explicit_style:
+        post_brief["style"] = explicit_style
+        reels_brief["style"] = explicit_style
+        story_brief["style"] = explicit_style
+
+    for _b in (post_brief, reels_brief, story_brief):
+        _b["source_category"] = candidate.get("category") or candidate.get("source_category")
+
+    # Researched format spec (reports/AI news social format playbook.md): variable decks,
+    # a forwardable "send line", rotating layout families and single-CTA endings.
+    deck = _plan_deck(canonical, candidate)
+    for _b in (post_brief, reels_brief, story_brief):
+        _b["send_line"] = deck["send_line"]
+    post_brief.update({k: deck[k] for k in ("deck_type", "key_points", "layout_family", "cta_variant")})
+    reels_brief["on_screen_points"] = (deck["key_points"][:2] or reels_brief.get("on_screen_points"))
+    if deck["send_line"] and deck["send_line"].strip().lower() not in reels_brief["body_narration"].lower():
+        reels_brief["body_narration"] = f"{reels_brief['body_narration']} {deck['send_line']}".strip()
+
+    # Per-platform captions (replaces the shared markdown template), only for formats being produced.
+    from src.caption_writer import write_captions
+    lab = detect_persona(title, url).get("lab", "AI")
+    fields = {"title": title, "hook": hook, "mechanism": mechanism, "implication": implication,
+              "proof": proof, "question": question, "send_line": deck["send_line"]}
+    wanted = (format_target or "all").lower()
+    for fmt_key, brief in (("post", post_brief), ("reel", reels_brief), ("story", story_brief)):
+        if wanted in ("all", "", fmt_key) or (wanted in ("posts", "carousel") and fmt_key == "post") \
+                or (wanted in ("stories",) and fmt_key == "story") or (wanted == "video" and fmt_key == "reel"):
+            try:
+                brief["platform_captions"] = write_captions(fields, url=url, lab=lab, fmt=fmt_key)
+            except Exception as cap_err:  # never block a render on caption polish
+                logger.warning("Caption writer failed for %s (%s); keeping template captions.", fmt_key, cap_err)
+            brief["hook_variants"] = canonical.get("hook_variants", [])
+            brief["hook_pattern"] = canonical.get("hook_pattern")
+
     return {
         "post": post_brief,
         "reel": reels_brief,
@@ -901,6 +1188,7 @@ def generate_director_directive(qualified: Dict[str, Any], target_format: Option
     canonical = generate_canonical_script(candidate, raw_content, format_target=fmt_target)
     briefs = route_format_briefs(canonical, candidate, format_target=fmt_target)
     res = briefs[fmt_target]
+    _resolve_render_style(res, fmt_target, record=False)
     res["visual_prompt"] = "9:16 vertical modern high-contrast luminous tech canvas"
     return res
 
@@ -916,31 +1204,30 @@ def stage_rendered_asset(directive: Dict[str, Any]) -> str:
     """
     fmt = directive.get("format", "post")
     timestamp = int(time.time())
+    norm_fmt = "reel" if fmt in ["video", "reel"] else ("story" if fmt == "story" else "post")
+    style = _resolve_render_style(directive, norm_fmt)
 
     if fmt in ["video", "reel"]:
         try:
             import asyncio
             from src.video_synthesizer import synthesize_broadcast_video
             filename = f"output_clip_{timestamp}.mp4"
-            logger.info("Synthesizing real 9:16 vertical motion video for Reel: %s", filename)
+            logger.info("Synthesizing real 9:16 vertical motion video for Reel: %s (Style: %s)", filename, style)
             rendered_path = asyncio.run(synthesize_broadcast_video(directive, f"output_clip_{timestamp}"))
             file_path = Path(rendered_path)
         except Exception as e:
             logger.exception("Video synthesis error, falling back to carousel: %s", e)
-            from src.carousel_generator import generate_carousel_deck
-            slides = generate_carousel_deck(directive, f"output_reel_{timestamp}")
+            slides = _render_deck_with_style(generate_carousel_deck, directive, f"output_reel_{timestamp}", style)
             file_path = Path(slides[0])
             filename = file_path.name
     elif fmt == "story":
-        from src.carousel_generator import generate_story_slides
-        logger.info("Generating 3-Slide Ephemeral Story Deck for Story: %s", directive.get("title"))
-        slides = generate_story_slides(directive, f"output_story_{timestamp}")
+        logger.info("Generating 3-Slide Ephemeral Story Deck for Story: %s (Style: %s)", directive.get("title"), style)
+        slides = _render_deck_with_style(generate_story_slides, directive, f"output_story_{timestamp}", style)
         file_path = Path(slides[0])
         filename = file_path.name
     else:
-        from src.carousel_generator import generate_carousel_deck
-        logger.info("Generating 7-Page Poster Carousel Deck for Post: %s", directive.get("title"))
-        slides = generate_carousel_deck(directive, f"output_carousel_{timestamp}")
+        logger.info("Generating 7-Page Poster Carousel Deck for Post: %s (Style: %s)", directive.get("title"), style)
+        slides = _render_deck_with_style(generate_carousel_deck, directive, f"output_carousel_{timestamp}", style)
         file_path = Path(slides[0])
         filename = file_path.name
 
@@ -949,7 +1236,7 @@ def stage_rendered_asset(directive: Dict[str, Any]) -> str:
     return upload_res["media_url"]
 
 
-def _record_post_in_db(
+def _record_post_in_db_raw(
     source_url: str,
     headline: str,
     format_type: str,
@@ -1018,6 +1305,21 @@ def _record_post_in_db(
     except Exception as db_err:
         logger.warning("Database insert/upsert failed for %s (%s): %s", headline, format_type, db_err)
         return None
+
+
+def _record_post_in_db(source_url: str, headline: str, format_type: str, media_url: str, hook: str,
+                       body: str, cta: str, captions: Dict[str, Any], payload: Dict[str, Any]) -> Optional[int]:
+    """Record the post, then register its experiment variants (hook pattern, style, format, hour)."""
+    post_id = _record_post_in_db_raw(source_url, headline, format_type, media_url, hook, body, cta, captions, payload)
+    if post_id and "error" not in (payload or {}):
+        try:
+            from src import experiments
+            brief = dict((payload or {}).get("brief") or {})
+            brief.setdefault("format", format_type)
+            experiments.record_post_variants(int(post_id), brief)
+        except Exception as exp_err:  # learning layer must never break publishing
+            logger.debug("Experiment assignment skipped for post %s: %s", post_id, exp_err)
+    return post_id
 
 
 def update_publish_outcome(post_id: int, dispatch_result: Dict[str, Any]) -> None:
@@ -1111,10 +1413,10 @@ def _evaluate_and_dispatch_asset(
 
             # Passive Telegram alert if TELEGRAM_MIRROR is on (admin alert only, never public channel)
             telegram_mirror = os.getenv("TELEGRAM_MIRROR", "false").lower() in ("true", "1", "yes")
-            admin_chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-            channel_id = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+            from src.telegram_reply_gate import private_admin_chat_id
+            admin_chat = private_admin_chat_id()
             bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-            if telegram_mirror and admin_chat and admin_chat != channel_id and not admin_chat.startswith("@") and bot_token:
+            if telegram_mirror and admin_chat and bot_token:
                 try:
                     alert_text = f"🛑 *QUALITY GATE BLOCKED BROADCAST*\nPost #{post_id} ({headline})\nReason: `{reason}`"
                     httpx.post(
@@ -1142,11 +1444,13 @@ def _evaluate_and_dispatch_asset(
     dispatch_res = dispatch_autonomous_broadcast(post_id, post_record, media=media_refs)
 
     # 3. Direct Telegram Channel Delivery (Live Broadcast)
+    # Single Telegram path: when the dispatcher's TELEGRAM_MIRROR already posted, don't post again.
     tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     tg_chan = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
-    if tg_token and tg_chan:
+    mirror_already_sent = os.getenv("TELEGRAM_MIRROR", "false").lower() in ("true", "1", "yes")
+    if tg_token and tg_chan and not mirror_already_sent:
         try:
-            caption_text = captions.get("short_form", f"{headline}\n\n#AI #EraOfAI")
+            caption_text = captions.get("telegram") or captions.get("short_form", f"{headline}\n\n#AI #EraOfAI")
             local_files = [m.get("local_path") for m in media_refs if m.get("local_path")]
             if format_type == "post" and local_files:
                 tg_res = send_telegram_post_carousel(tg_chan, local_files, caption_text, bot_token=tg_token)
@@ -1169,11 +1473,18 @@ def _evaluate_and_dispatch_asset(
                     "attempts": 1,
                     "latency_ms": 150
                 })
+                # Re-aggregate so e.g. TikTok draft + Telegram published reads "partial", not "draft".
+                try:
+                    from src.publisher_autonomous import compute_overall_status
+                    dispatch_res["overall"] = compute_overall_status(dispatch_res["results"])
+                except Exception as agg_err:
+                    logger.debug("Overall status re-aggregation skipped: %s", agg_err)
                 try:
                     with sqlite3.connect(DATABASE_PATH) as conn:
                         conn.execute(
-                            "UPDATE posts SET telegram_message_id = ?, publish_results_json = ? WHERE id = ?",
-                            (str(tg_msg_id) if tg_msg_id else None, json.dumps(dispatch_res["results"]), post_id)
+                            "UPDATE posts SET telegram_message_id = ?, publish_results_json = ?, publish_status = ? WHERE id = ?",
+                            (str(tg_msg_id) if tg_msg_id else None, json.dumps(dispatch_res["results"]),
+                             dispatch_res.get("overall"), post_id)
                         )
                         conn.commit()
                 except Exception as db_err:
@@ -1184,7 +1495,10 @@ def _evaluate_and_dispatch_asset(
     return dispatch_res
 
 
-def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def execute_broadcast_cycle(
+    target_format: Optional[str] = None,
+    candidates_override: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
     """
     Run 5-stage autonomous broadcast cycle conforming strictly to prompt architecture:
     [MCP/Harvest] -> [1. CURATOR] -> [2. SCRIPTWRITER] -> [3. FORMAT ROUTER] -> [4. QUALITY GATE] -> [5. AUTONOMOUS DISPATCH]
@@ -1206,25 +1520,43 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
         return {"status": "locked", "message": "Broadcast cycle already running (cycle locked)."}
 
     try:
+        if not llm_client.is_configured() and not llm_client.allow_template_fallback():
+            logger.error("Broadcast cycle skipped: no LLM configured (set GEMINI_API_KEY). Failing closed; nothing published.")
+            return {"status": "llm_unavailable", "message": "No LLM configured; refusing to publish template content."}
+        if llm_client.is_configured() and llm_client.quota_blocked_until() and not llm_client.allow_template_fallback():
+            logger.error("Broadcast cycle skipped: the AI provider's daily quota is used up. Nothing published.")
+            return {"status": "llm_quota_exhausted", "message": "Daily AI quota used up; retrying after it resets."}
         logger.info("=== STARTING 5-STAGE AUTONOMOUS BROADCAST CYCLE (target_format=%s) ===", target_format)
-        candidates = harvest_candidate_stories()
+        # The breaking-news fast lane hands over specific, already-ranked official signals.
+        candidates = list(candidates_override) if candidates_override else harvest_candidate_stories()
 
         if not candidates:
             logger.info("No candidates harvested in this cycle. Skipping broadcast.")
             return None
 
         # Stage 1: Curator Scoring & Deduplication Check
+        # AI-call budget: stories the editor or fast lane already chose need no scoring, and
+        # otherwise only the best-ranked few are scored (it used to score every candidate).
         curated_candidates = []
+        scored = 0
+        curator_limit = int(os.getenv("CURATOR_LLM_LIMIT", "3"))
         for cand in candidates:
+            if not candidates_override and scored >= curator_limit:
+                break
             if is_already_covered(cand["url"], cand["headline"]):
                 continue
-
-            scoring_res = score_story_curation(cand["headline"], cand.get("summary", ""), cand["url"])
+            scored += 1
+            if candidates_override:
+                scoring_res = {"scores": {"total": 30}, "qualifies": True,
+                               "justification": "selected by the editor plan / breaking-news lane"}
+            else:
+                scoring_res = score_story_curation(cand["headline"], cand.get("summary", ""), cand["url"])
             scores = scoring_res.get("scores", {})
             total_score = scores.get("total", 0)
             logger.info("Curator Score for '%s': %s/40 (Qualifies: %s)", cand["headline"][:50], total_score, scoring_res.get("qualifies", False))
 
-            if total_score >= 25 or scoring_res.get("qualifies", False):
+            # Fast-lane signals are official lab launches already vetted by the source engine.
+            if candidates_override or total_score >= 25 or scoring_res.get("qualifies", False):
                 cand["curation_scores"] = scores
                 cand["curation_justification"] = scoring_res.get("justification", "")
                 curated_candidates.append(cand)
@@ -1243,17 +1575,6 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
         timestamp = int(time.time())
         telegram_mirror = os.getenv("TELEGRAM_MIRROR", "false").lower() in ("true", "1", "yes")
 
-        def fetch_story_content(cand: Dict[str, Any]) -> str:
-            raw = cand.get("summary", "")
-            try:
-                fetch_res = tool_web_fetch(cand["url"])
-                fetched_text = fetch_res.get("content", "")
-                if len(fetched_text) >= 200:
-                    raw = fetched_text[:12000]
-            except Exception as e:
-                logger.warning("Web fetch failed for %s: %s. Using summary.", cand["url"], e)
-            return raw
-
         # -------------------------------------------------------------------------
         # BRANCH 1: Target format is explicitly "post"
         # -------------------------------------------------------------------------
@@ -1268,9 +1589,10 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
             post_script = generate_canonical_script(selected, content, format_target="post")
             briefs = route_format_briefs(post_script, selected, format_target="post")
             post_brief = briefs["post"]
+            post_style = _resolve_render_style(post_brief, "post")
 
-            logger.info("Generating 7-Page Poster Carousel Deck for **POST**...")
-            post_slides = generate_carousel_deck(post_brief, f"post_deck_{timestamp}")
+            logger.info("Generating 7-Page Poster Carousel Deck for **POST** (Style Theme: %s)...", post_style.upper())
+            post_slides = _render_deck_with_style(generate_carousel_deck, post_brief, f"post_deck_{timestamp}", post_style)
 
             # Media staging
             media_refs = [stage_media_asset(slide, f"renders/{Path(slide).name}") for slide in post_slides]
@@ -1330,19 +1652,9 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
             reel_script = generate_canonical_script(selected, content, format_target="reel")
             briefs = route_format_briefs(reel_script, selected, format_target="reel")
             reel_brief = briefs["reel"]
+            reel_style = _resolve_render_style(reel_brief, "reel")
 
-            # Dynamic Aesthetic Theme Assignment
-            hl_lower = (selected.get("headline") or "").lower()
-            if any(k in hl_lower for k in ("weights", "open source", "github", "release", "model", "llama", "deepseek", "qwen", "code")):
-                reel_brief["style"] = "cyberpunk"
-            elif any(k in hl_lower for k in ("benchmark", "paper", "arxiv", "evaluation", "score", "reasoning", "swe-bench")):
-                reel_brief["style"] = "minimalist"
-            elif any(k in hl_lower for k in ("antitrust", "lawsuit", "regulation", "acquisition", "billion", "revenue", "policy", "scandal")):
-                reel_brief["style"] = "news_desk"
-            else:
-                reel_brief["style"] = "keynote"
-
-            logger.info("Synthesizing 9:16 Vertical Motion Video for **REELS** (Style Theme: %s)...", reel_brief["style"].upper())
+            logger.info("Synthesizing 9:16 Vertical Motion Video for **REELS** (Style Theme: %s)...", reel_style.upper())
             reel_video_path = ""
             try:
                 reel_video_path = asyncio.run(synthesize_broadcast_video(reel_brief, f"reel_clip_{timestamp}"))
@@ -1431,9 +1743,10 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
             story_script = generate_canonical_script(selected, content, format_target="story")
             briefs = route_format_briefs(story_script, selected, format_target="story")
             story_brief = briefs["story"]
+            story_style = _resolve_render_style(story_brief, "story")
 
-            logger.info("Generating 3-Slide Ephemeral Story Deck for **STORY**...")
-            story_slides = generate_story_slides(story_brief, f"story_deck_{timestamp}")
+            logger.info("Generating 3-Slide Ephemeral Story Deck for **STORY** (Style Theme: %s)...", story_style.upper())
+            story_slides = _render_deck_with_style(generate_story_slides, story_brief, f"story_deck_{timestamp}", story_style)
 
             media_refs = [stage_media_asset(slide, f"renders/{Path(slide).name}") for slide in story_slides]
             media_url = media_refs[0].get("public_url") or f"/media/{Path(story_slides[0]).name}"
@@ -1513,7 +1826,8 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
         content_post = fetch_story_content(cand_post)
         script_post = generate_canonical_script(cand_post, content_post, format_target="post")
         brief_post = route_format_briefs(script_post, cand_post, format_target="post")["post"]
-        post_slides = generate_carousel_deck(brief_post, f"post_deck_{timestamp}")
+        post_style = _resolve_render_style(brief_post, "post")
+        post_slides = _render_deck_with_style(generate_carousel_deck, brief_post, f"post_deck_{timestamp}", post_style)
         media_refs_post = [stage_media_asset(slide, f"renders/{Path(slide).name}") for slide in post_slides]
         media_url_post = media_refs_post[0].get("public_url") or f"/media/{Path(post_slides[0]).name}"
 
@@ -1547,7 +1861,8 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
         content_story = fetch_story_content(cand_story)
         script_story = generate_canonical_script(cand_story, content_story, format_target="story")
         brief_story = route_format_briefs(script_story, cand_story, format_target="story")["story"]
-        story_slides = generate_story_slides(brief_story, f"story_deck_{timestamp}")
+        story_style = _resolve_render_style(brief_story, "story")
+        story_slides = _render_deck_with_style(generate_story_slides, brief_story, f"story_deck_{timestamp}", story_style)
         media_refs_story = [stage_media_asset(slide, f"renders/{Path(slide).name}") for slide in story_slides]
         media_url_story = media_refs_story[0].get("public_url") or f"/media/{Path(story_slides[0]).name}"
 
@@ -1581,6 +1896,7 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
         content_reel = fetch_story_content(cand_reel)
         script_reel = generate_canonical_script(cand_reel, content_reel, format_target="reel")
         brief_reel = route_format_briefs(script_reel, cand_reel, format_target="reel")["reel"]
+        _resolve_render_style(brief_reel, "reel")
         reel_video_path = ""
         try:
             reel_video_path = asyncio.run(synthesize_broadcast_video(brief_reel, f"reel_clip_{timestamp}"))
@@ -1650,6 +1966,10 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
             }
         }
 
+    except ScriptUnavailable as script_err:
+        logger.error("Broadcast cycle aborted: no grounded script (%s). Nothing published.", script_err)
+        return {"status": "llm_failed", "message": str(script_err)}
+
     finally:
         try:
             from src.storage_manager import purge_staging_directory
@@ -1666,24 +1986,18 @@ def execute_broadcast_cycle(target_format: Optional[str] = None) -> Optional[Dic
 
 def run_scheduled_sidecar(interval_hours: Optional[int] = None):
     """
-    Run continuous sidecar loop conforming to Antigravity Scheduled Sidecar directives.
-    Defaults to SCHEDULE_INTERVAL_HOURS from config/.env (1 hour).
+    Legacy entry point (launchd `pipeline.py --sidecar`, `manage.py sidecar`).
+    Delegates to the single scheduler; `interval_hours` is ignored (cadences
+    come from SCHEDULE_* env vars). Exits if another scheduler already runs.
     """
-    if interval_hours is None:
-        interval_hours = int(os.getenv("SCHEDULE_INTERVAL_HOURS", "1"))
+    from src import scheduler
 
-    logger.info("AI Tech Broadcaster sidecar activated. Interval: every %s hour(s).", interval_hours)
-    interval_seconds = interval_hours * 3600
-
-    while True:
-        try:
-            execute_broadcast_cycle()
-        except Exception as e:
-            logger.exception("Broadcast cycle error: %s", e)
-
-        logger.info("Cycle complete. Sleeping for %s hour(s)...", interval_hours)
-        time.sleep(interval_seconds)
-
+    if interval_hours is not None:
+        logger.info("--interval is ignored; cadences are configured via SCHEDULE_* env vars.")
+    try:
+        scheduler.run_forever()
+    except scheduler.SchedulerAlreadyRunning as exc:
+        logger.warning("Scheduler not started: %s", exc)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AI Tech Broadcaster Pipeline Engine")

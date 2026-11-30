@@ -68,10 +68,15 @@ start() {
     fi
 
     echo "🚀 Starting AutoBroadcaster in 24/7 autonomous mode..."
-    rm -f "$PROJECT_DIR/storage/.cycle.lock"
+    # NOTE: storage/.cycle.lock is an fcntl lock; a leftover file is harmless (the kernel
+    # drops the lock when its holder exits), so it is NOT deleted here — deleting it while a
+    # manual `trigger` run holds it would let two cycles run concurrently.
+
+    # Bind to loopback by default; set WEBHOOK_HOST=0.0.0.0 explicitly to expose on the LAN.
+    BIND_HOST="${WEBHOOK_HOST:-127.0.0.1}"
 
     # Start with nohup so closing the terminal never kills the agent
-    nohup "$UVICORN_BIN" src.webhook_server:app --host 0.0.0.0 --port 8000 > "$LOG_FILE" 2>&1 &
+    nohup "$UVICORN_BIN" src.webhook_server:app --host "$BIND_HOST" --port 8000 > "$LOG_FILE" 2>&1 &
     PID=$!
     echo "$PID" > "$PID_FILE"
 

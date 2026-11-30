@@ -12,17 +12,21 @@ import os
 import sys
 import hmac
 import hashlib
+import html as html_lib
+import re
+import secrets
 import time
 import json
 import logging
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, Header, Query, Body
-from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.responses import JSONResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 
@@ -84,13 +88,20 @@ if sys.platform == "win32":
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
-TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "antigravity_hitl_cryptographic_hmac_secret_2026")
+TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+# Per-process fallback HMAC key for Telegram approval tokens when TELEGRAM_WEBHOOK_SECRET is unset.
+# Never a hard-coded literal: tokens minted by this process stay verifiable by this process
+# (long-polling mode), but cannot be forged by anyone who has read the source code.
+_EPHEMERAL_HMAC_SECRET: Optional[str] = None
 AYRSHARE_API_KEY = os.getenv("AYRSHARE_API_KEY", "")
 AYRSHARE_PROFILE_KEY = os.getenv("AYRSHARE_PROFILE_KEY", "")
 SCHEDULE_INTERVAL_HOURS = int(os.getenv("SCHEDULE_INTERVAL_HOURS", "1"))
 SCHEDULE_STORY_MINUTES = int(os.getenv("SCHEDULE_STORY_MINUTES", "15"))
 SCHEDULE_REEL_MINUTES = int(os.getenv("SCHEDULE_REEL_MINUTES", "30"))
 SCHEDULE_POST_MINUTES = int(os.getenv("SCHEDULE_POST_MINUTES", "60"))
+SCHEDULE_ENGAGE_MINUTES = int(os.getenv("SCHEDULE_ENGAGE_MINUTES", "15"))
+SCHEDULE_INSIGHTS_HOURS = int(os.getenv("SCHEDULE_INSIGHTS_HOURS", "6"))
+ENABLE_CHRONO_SCHEDULER = os.getenv("ENABLE_CHRONO_SCHEDULER", "true").strip().lower() in ("true", "1", "yes", "on")
 
 # Global Sidecar Thread & Multi-Cadence State
 sidecar_running = False
@@ -100,6 +111,8 @@ last_scan_result: Optional[str] = None
 last_story_time: Optional[float] = None
 last_reel_time: Optional[float] = None
 last_post_time: Optional[float] = None
+last_engage_time: Optional[float] = None
+last_insights_time: Optional[float] = None
 pipeline_phase = "idle"  # idle | scraping | qualifying | directing | rendering | awaiting_hitl | broadcasting
 phase_timestamp = time.time()
 
@@ -107,6 +120,137 @@ app = FastAPI(title="AutoProdcaster — Autonomous Omnichannel Keynote Studio")
 
 # Mount staging directory for media asset streaming
 app.mount("/media", StaticFiles(directory=str(STAGING_DIR)), name="media")
+
+
+# ---------------------------------------------------------------------------
+# Security: admin API key gate (single middleware for every mutating/control route)
+# ---------------------------------------------------------------------------
+
+MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+TELEGRAM_WEBHOOK_PATH = "/api/telegram/webhook"
+
+# Routes authenticated by their own mechanism instead of ADMIN_API_KEY.
+ADMIN_AUTH_EXEMPT_PATHS = frozenset({
+    TELEGRAM_WEBHOOK_PATH,  # verified via X-Telegram-Bot-Api-Secret-Token
+})
+
+# GET routes that trigger actions, call third-party APIs with stored credentials,
+# or can expose secrets (log lines, credential diagnostics, HMAC tokens).
+PROTECTED_GET_PATTERNS = (
+    re.compile(r"^/api/cron(/.*)?$"),
+    re.compile(r"^/api/platforms/[^/]+/diagnose$"),
+    re.compile(r"^/api/logs$"),
+    re.compile(r"^/api/posts/[^/]+/verify-social$"),
+)
+
+
+def _route_requires_admin(method: str, path: str) -> bool:
+    norm = path.rstrip("/") or "/"
+    if norm in ADMIN_AUTH_EXEMPT_PATHS:
+        return False
+    if method.upper() in MUTATING_METHODS:
+        return True
+    return any(p.match(norm) for p in PROTECTED_GET_PATTERNS)
+
+
+def _extract_api_key(request: Request) -> str:
+    auth = request.headers.get("authorization", "")
+    if auth[:7].lower() == "bearer ":
+        return auth[7:].strip()
+    return request.headers.get("x-api-key", "").strip()
+
+
+def check_admin_api_key(request: Request) -> Optional[Response]:
+    """Return an error response when the request lacks a valid ADMIN_API_KEY, else None (fail closed)."""
+    expected = os.getenv("ADMIN_API_KEY", "").strip()
+    if not expected:
+        logger.error("Rejected %s %s: ADMIN_API_KEY is not configured (control API disabled).",
+                     request.method, request.url.path)
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Admin API disabled: ADMIN_API_KEY is not configured on the server.",
+                     "auth_required": True},
+        )
+    provided = _extract_api_key(request)
+    if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        client_host = request.client.host if request.client else "unknown"
+        logger.warning("Rejected unauthenticated %s %s from %s", request.method, request.url.path, client_host)
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Missing or invalid admin API key.", "auth_required": True},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return None
+
+
+@app.middleware("http")
+async def admin_api_key_middleware(request: Request, call_next):
+    if _route_requires_admin(request.method, request.url.path):
+        denied = check_admin_api_key(request)
+        if denied is not None:
+            return denied
+    return await call_next(request)
+
+
+def verify_telegram_webhook_secret(request: Request) -> Optional[Response]:
+    """Constant-time check of X-Telegram-Bot-Api-Secret-Token against TELEGRAM_WEBHOOK_SECRET (fail closed)."""
+    expected = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    if not expected:
+        logger.error("Rejected Telegram webhook: TELEGRAM_WEBHOOK_SECRET is not configured.")
+        return JSONResponse(status_code=503, content={"ok": False, "error": "webhook secret not configured"})
+    provided = request.headers.get("x-telegram-bot-api-secret-token", "")
+    if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        client_host = request.client.host if request.client else "unknown"
+        logger.warning("Rejected Telegram webhook with missing/invalid secret token from %s", client_host)
+        return JSONResponse(status_code=401, content={"ok": False, "error": "invalid webhook secret"})
+    return None
+
+
+def _is_telegram_admin(obj: Dict[str, Any]) -> bool:
+    """True when a Telegram message/callback comes from an allowlisted admin user or chat."""
+    from src.telegram_reply_gate import is_telegram_admin
+    return is_telegram_admin(obj)
+
+
+CYCLE_LOCK_PATH = root_dir / "storage" / ".cycle.lock"
+
+
+def _release_cycle_lock_if_idle(lock_path: Optional[Path] = None) -> str:
+    """
+    Remove the cycle lock file only when no live process holds its fcntl lock.
+
+    Returns "cleared", "not_found" or "held". Unlinking a file that another process
+    holds flock() on would let a second cycle create a fresh inode and run concurrently.
+    """
+    lock_path = lock_path or CYCLE_LOCK_PATH
+    if not lock_path.exists():
+        return "not_found"
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX
+        fcntl = None
+    try:
+        fh = open(lock_path, "a+")
+    except FileNotFoundError:
+        return "not_found"
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, PermissionError, OSError):
+                return "held"
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            return "not_found"
+        return "cleared"
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        fh.close()
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -305,9 +449,33 @@ def init_db():
 init_db()
 
 
+def _get_hmac_secret() -> str:
+    """
+    Resolve the HMAC key used for Telegram approval-button tokens.
+
+    Uses TELEGRAM_WEBHOOK_SECRET when configured. Otherwise generates a random
+    per-process secret (logged once as a warning) instead of falling back to a
+    public hard-coded literal. Consequence: without the env var, approval buttons
+    only verify inside the process that sent them (fine for local long-polling,
+    broken across restarts / serverless invocations — set the env var there).
+    """
+    global _EPHEMERAL_HMAC_SECRET
+    configured = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    if configured:
+        return configured
+    if _EPHEMERAL_HMAC_SECRET is None:
+        _EPHEMERAL_HMAC_SECRET = secrets.token_urlsafe(32)
+        logger.warning(
+            "TELEGRAM_WEBHOOK_SECRET is not set: using a random per-process HMAC secret. "
+            "Telegram approval buttons will stop verifying after a restart. "
+            "Set TELEGRAM_WEBHOOK_SECRET in config/.env for durable approvals."
+        )
+    return _EPHEMERAL_HMAC_SECRET
+
+
 def generate_hmac_token(source_url: str, post_id: int) -> str:
     message = f"{source_url}:{post_id}".encode("utf-8")
-    secret = TELEGRAM_WEBHOOK_SECRET.encode("utf-8")
+    secret = _get_hmac_secret().encode("utf-8")
     return hmac.new(secret, message, hashlib.sha256).hexdigest()[:24]
 
 
@@ -519,8 +687,18 @@ def publish_dispatcher(post_record: Dict[str, Any]) -> Dict[str, Any]:
 
 def process_telegram_callback(cb: Dict[str, Any]):
     """Process callback query when user clicks an inline button on Telegram."""
+    data = str(cb.get("data") or "").strip()
+    if not _is_telegram_admin(cb):
+        logger.warning(
+            "Ignored Telegram callback %r from non-admin user=%s chat=%s",
+            data[:40], (cb.get("from") or {}).get("id"), ((cb.get("message") or {}).get("chat") or {}).get("id"),
+        )
+        return {"ok": False, "handled": True, "error": "UNAUTHORIZED"}
+    if data.startswith("reply:"):
+        from src.telegram_reply_gate import handle_reply_callback
+        return handle_reply_callback(cb)
+
     query_id = cb.get("id")
-    data = cb.get("data", "")
     from_user = cb.get("from", {}).get("first_name") or cb.get("from", {}).get("username", "Editor")
     chat_id = cb.get("message", {}).get("chat", {}).get("id")
     msg_id = cb.get("message", {}).get("message_id")
@@ -631,6 +809,20 @@ def update_telegram_message(chat_id: int, message_id: int, text: str):
 
 def process_telegram_message(msg: Dict[str, Any]):
     """Process incoming direct text commands and news URLs from Telegram."""
+    if not _is_telegram_admin(msg):
+        logger.warning(
+            "Ignored Telegram message from non-admin user=%s chat=%s",
+            (msg.get("from") or {}).get("id"), (msg.get("chat") or {}).get("id"),
+        )
+        return None
+    try:
+        from src.telegram_reply_gate import handle_reply_edit_message
+        edit_res = handle_reply_edit_message(msg)
+        if edit_res is not None:
+            return edit_res
+    except Exception as edit_err:
+        logger.warning("Reply edit message routing error: %s", edit_err)
+
     chat_id = msg.get("chat", {}).get("id")
     text = (msg.get("text") or "").strip()
     from_user = msg.get("from", {}).get("first_name") or msg.get("from", {}).get("username", "Editor")
@@ -709,6 +901,9 @@ def process_telegram_message(msg: Dict[str, Any]):
         return
 
     if text.startswith("http://") or text.startswith("https://"):
+        if "youtube.com" in lower or "youtu.be" in lower:
+            reply("⚠️ YouTube URLs are unsupported under the zero-YouTube policy.")
+            return
         reply(f"🔗 Processing primary source URL: {text}\nBroadcasting to {TELEGRAM_CHANNEL_ID} immediately...")
 
         def run_url_cycle():
@@ -818,86 +1013,26 @@ def telegram_polling_worker():
         time.sleep(0.5)
 
 
-def sidecar_worker():
-    """
-    Multi-Cadence Autonomous Broadcaster Sidecar Loop.
-    Executes tiered autonomous generation cycles:
-    - ⚡ Stories: every 15 minutes (SCHEDULE_STORY_MINUTES)
-    - 🎬 Reels: every 30 minutes / half hour (SCHEDULE_REEL_MINUTES)
-    - 📰 Feed Posts: every 60 minutes / 1 hour (SCHEDULE_POST_MINUTES)
-    """
-    global sidecar_running, last_story_time, last_reel_time, last_post_time
-    global pipeline_phase, phase_timestamp, last_scan_time, last_scan_result
-    from src.pipeline import execute_broadcast_cycle
+def _chrono_gate_allows(format_type: str, now_ts: float, last_ts: Optional[float],
+                        interval_minutes: int) -> Tuple[bool, str]:
+    """Backward-compatible alias; the logic lives in src.scheduler."""
+    from src import scheduler
+    return scheduler.chrono_gate_allows(format_type, now_ts, last_ts, interval_minutes)
 
-    logger.info(
-        "Autonomous Multi-Cadence Sidecar activated: Story (%sm), Reel (%sm), Post (%sm)",
-        SCHEDULE_STORY_MINUTES, SCHEDULE_REEL_MINUTES, SCHEDULE_POST_MINUTES
-    )
 
-    # Stagger initial triggers smoothly on startup
-    init_now = time.time()
-    if last_story_time is None:
-        last_story_time = init_now - (SCHEDULE_STORY_MINUTES * 60) + 15
-    if last_reel_time is None:
-        last_reel_time = init_now - (SCHEDULE_REEL_MINUTES * 60) + 90
-    if last_post_time is None:
-        last_post_time = init_now - (SCHEDULE_POST_MINUTES * 60) + 240
+def run_sidecar_tick(now: Optional[float] = None) -> Dict[str, Any]:
+    """One scheduler tick (delegates to the single scheduler in src.scheduler)."""
+    from src import scheduler
+    sched = scheduler.SCHEDULER or scheduler.Scheduler()
+    return sched.tick(now)
 
-    while sidecar_running:
-        now = time.time()
 
-        # 1. Check Story Cadence (every 15 mins)
-        if last_story_time is None or (now - last_story_time >= SCHEDULE_STORY_MINUTES * 60):
-            try:
-                logger.info("Executing scheduled Story cycle (every %s mins)...", SCHEDULE_STORY_MINUTES)
-                pipeline_phase = "directing"
-                phase_timestamp = time.time()
-                story_res = execute_broadcast_cycle(target_format="story")
-                last_scan_result = f"Story #{story_res.get('post_id')} staged" if story_res else "Story: no new stories"
-            except Exception as e:
-                logger.exception("Story cycle error: %s", e)
-                last_scan_result = f"Story error: {str(e)[:40]}"
-            finally:
-                last_story_time = time.time()
-                last_scan_time = last_story_time
-                pipeline_phase = "idle"
-
-        # 2. Check Reel Cadence (every 30 mins)
-        now = time.time()
-        if last_reel_time is None or (now - last_reel_time >= SCHEDULE_REEL_MINUTES * 60):
-            try:
-                logger.info("Executing scheduled Reel cycle (every %s mins)...", SCHEDULE_REEL_MINUTES)
-                pipeline_phase = "directing"
-                phase_timestamp = time.time()
-                reel_res = execute_broadcast_cycle(target_format="reel")
-                last_scan_result = f"Reel #{reel_res.get('post_id')} staged" if reel_res else "Reel: no new stories"
-            except Exception as e:
-                logger.exception("Reel cycle error: %s", e)
-                last_scan_result = f"Reel error: {str(e)[:40]}"
-            finally:
-                last_reel_time = time.time()
-                last_scan_time = last_reel_time
-                pipeline_phase = "idle"
-
-        # 3. Check Post Cadence (every 60 mins)
-        now = time.time()
-        if last_post_time is None or (now - last_post_time >= SCHEDULE_POST_MINUTES * 60):
-            try:
-                logger.info("Executing scheduled Feed Post cycle (every %s mins)...", SCHEDULE_POST_MINUTES)
-                pipeline_phase = "directing"
-                phase_timestamp = time.time()
-                post_res = execute_broadcast_cycle(target_format="post")
-                last_scan_result = f"Feed Post #{post_res.get('post_id')} staged" if post_res else "Post: no new stories"
-            except Exception as e:
-                logger.exception("Feed Post cycle error: %s", e)
-                last_scan_result = f"Post error: {str(e)[:40]}"
-            finally:
-                last_post_time = time.time()
-                last_scan_time = last_post_time
-                pipeline_phase = "idle"
-
-        time.sleep(10)
+def _start_embedded_scheduler() -> bool:
+    """Start the single scheduler inside this server process (one per machine, lock-enforced)."""
+    global sidecar_running
+    from src import scheduler
+    sidecar_running = scheduler.start_background()
+    return sidecar_running
 
 
 @app.on_event("startup")
@@ -907,12 +1042,13 @@ def server_startup_event():
     if not os.getenv("VERCEL"):
         # Start Telegram polling worker in background
         threading.Thread(target=telegram_polling_worker, daemon=True).start()
-        # Start sidecar worker if not already running
-        if not sidecar_running:
-            sidecar_running = True
-            sidecar_thread = threading.Thread(target=sidecar_worker, daemon=True)
-            sidecar_thread.start()
-            logger.info("Autonomous Multi-Cadence Broadcaster automatically started on server boot.")
+        # The single scheduler (lock-enforced). Set SCHEDULER_EMBEDDED=false when the
+        # scheduler runs as its own service (`manage.py run` under launchd).
+        if os.getenv("SCHEDULER_EMBEDDED", "true").strip().lower() in ("1", "true", "yes", "on"):
+            if _start_embedded_scheduler():
+                logger.info("Single scheduler started inside the web server.")
+            else:
+                logger.info("Scheduler already running in another process; web server is UI/API only.")
 
 
 # ---------------------------------------------------------------------------
@@ -935,7 +1071,7 @@ def health_check():
 def tiktok_oauth_callback(code: Optional[str] = None, error: Optional[str] = None, error_description: Optional[str] = None):
     """Handle TikTok OAuth v2 callback, exchange code, and persist tokens."""
     if error or not code:
-        err_msg = error_description or error or "No code provided"
+        err_msg = html_lib.escape(str(error_description or error or "No code provided"))
         return HTMLResponse(f"""
         <html>
         <body style="font-family:sans-serif; text-align:center; padding:50px; background:#0f172a; color:#f8fafc;">
@@ -961,7 +1097,7 @@ def tiktok_oauth_callback(code: Optional[str] = None, error: Optional[str] = Non
     <html>
     <body style="font-family:sans-serif; text-align:center; padding:50px; background:#0f172a; color:#f8fafc;">
         <h1 style="color:#ef4444;">❌ Token Exchange Failed</h1>
-        <p>{res.get('message') or res}</p>
+        <p>{html_lib.escape(str(res.get('message') or res))}</p>
     </body>
     </html>
     """, status_code=400)
@@ -1001,16 +1137,33 @@ def get_system_status():
         rem = (interval_min * 60) - elapsed
         return max(0, int(rem))
 
+    from src import scheduler as _sched
+    _state = _sched.SchedulerState()
+    last_story_time = _state.last("story")
+    last_reel_time = _state.last("reel")
+    last_post_time = _state.last("post")
+    last_engage_time = _state.last("engage")
+    last_insights_time = _state.last("insights")
     cadence = {
+        "radar_interval_min": _sched.intervals()["radar"] // 60,
+        "last_radar_time": _state.last("radar"),
+        "daily_caps": _sched.daily_caps(),
         "story_interval_min": SCHEDULE_STORY_MINUTES,
         "reel_interval_min": SCHEDULE_REEL_MINUTES,
         "post_interval_min": SCHEDULE_POST_MINUTES,
+        "engage_interval_min": SCHEDULE_ENGAGE_MINUTES,
+        "insights_interval_hours": SCHEDULE_INSIGHTS_HOURS,
+        "chrono_scheduler_enabled": os.getenv("ENABLE_CHRONO_SCHEDULER", "true").strip().lower() in ("true", "1", "yes", "on"),
         "last_story_time": last_story_time,
         "last_reel_time": last_reel_time,
         "last_post_time": last_post_time,
+        "last_engage_time": last_engage_time,
+        "last_insights_time": last_insights_time,
         "next_story_sec": calc_next_sec(last_story_time, SCHEDULE_STORY_MINUTES),
         "next_reel_sec": calc_next_sec(last_reel_time, SCHEDULE_REEL_MINUTES),
         "next_post_sec": calc_next_sec(last_post_time, SCHEDULE_POST_MINUTES),
+        "next_engage_sec": calc_next_sec(last_engage_time, SCHEDULE_ENGAGE_MINUTES),
+        "next_insights_sec": calc_next_sec(last_insights_time, SCHEDULE_INSIGHTS_HOURS * 60),
     }
 
     return {
@@ -1114,7 +1267,8 @@ def get_posts(status: Optional[str] = Query(None), category: Optional[str] = Que
                 query += " AND format_type IN ('post', 'image', 'text_image', 'graphic')"
         query += " ORDER BY id DESC"
         rows = conn.execute(query, params).fetchall()
-        return [dict(r) for r in rows]
+        # Public listing: never expose the HMAC approval token for each post.
+        return [{k: v for k, v in dict(r).items() if k != "verification_token"} for r in rows]
 
 
 @app.get("/api/posts/{post_id}/verify-social")
@@ -1130,7 +1284,21 @@ def verify_post_social(post_id: int):
         post = dict(row)
 
         is_published = (post["approval_status"] == "published")
-        ayr_id = post.get("ayrshare_post_id") or (f"ayr_pub_{post_id}98234" if is_published else None)
+        ayr_id = post.get("ayrshare_post_id")  # never fabricate an external id
+        from src.publish_types import is_draft_result, is_live_published_result
+        try:
+            _results = json.loads(post.get("publish_results_json") or "[]") or []
+        except (TypeError, ValueError):
+            _results = []
+        _tt = [r for r in _results if isinstance(r, dict) and r.get("platform") == "tiktok"]
+        if any(is_live_published_result(r) for r in _tt):
+            tiktok_status = "CONFIRMED_POSTED"
+        elif any(is_draft_result(r) for r in _tt):
+            tiktok_status = "DRAFT_IN_INBOX"
+        elif _tt:
+            tiktok_status = str(_tt[-1].get("status", "unknown")).upper()
+        else:
+            tiktok_status = "NOT_SENT"
         pub_time = post.get("published_at") or post.get("created_at")
 
         live_ayr_status = None
@@ -1157,7 +1325,7 @@ def verify_post_social(post_id: int):
             "channels": {
                 "tiktok": {
                     "platform": "TikTok",
-                    "status": "CONFIRMED_POSTED" if is_published else "PENDING_APPROVAL",
+                    "status": tiktok_status,
                     "account": "EraofAi",
                     "format": "9:16 Vertical Video / Reel",
                     "aigc_label": "AI-Generated Content Disclosed",
@@ -1228,15 +1396,27 @@ def update_post_content(post_id: int, payload: Dict[str, Any] = Body(...)):
 @app.post("/api/telegram/webhook")
 async def telegram_webhook(request: Request):
     """Direct webhook endpoint for receiving Telegram updates in serverless Vercel environments."""
+    denied = verify_telegram_webhook_secret(request)
+    if denied is not None:
+        return denied
     try:
         data = await request.json()
+        resp_payload: Dict[str, Any] = {"ok": True}
         cb = data.get("callback_query")
         if cb:
-            process_telegram_callback(cb)
+            cb_data = str(cb.get("data") or "").strip()
+            if cb_data.startswith("reply:"):
+                # handle_reply_callback enforces the TELEGRAM_ADMIN_IDS allowlist itself.
+                from src.telegram_reply_gate import handle_reply_callback
+                resp_payload["reply_callback"] = handle_reply_callback(cb)
+            else:
+                process_telegram_callback(cb)
         msg = data.get("message")
         if msg:
-            process_telegram_message(msg)
-        return {"ok": True}
+            msg_res = process_telegram_message(msg)
+            if msg_res is not None:
+                resp_payload["reply_edit"] = msg_res
+        return resp_payload
     except Exception as e:
         logger.warning("Telegram webhook error: %s", e)
         return {"ok": False, "error": str(e)}
@@ -1281,6 +1461,8 @@ def trigger_scan(background_tasks: BackgroundTasks, format_type: Optional[str] =
 @app.api_route("/api/cron/story", methods=["GET", "POST"])
 def cron_story(background_tasks: BackgroundTasks):
     """Triggered every 15 minutes by Vercel Cron or external scheduler."""
+    if os.getenv("ALLOW_REMOTE_CRON", "false").strip().lower() not in ("1", "true", "yes", "on"):
+        return JSONResponse(status_code=410, content={"ok": False, "error": "Remote cron disabled: the single local scheduler owns publishing (set ALLOW_REMOTE_CRON=true to re-enable)."})
     logger.info("Cron trigger received: Story cycle (15m)")
     return trigger_scan(background_tasks, format_type="story")
 
@@ -1288,6 +1470,8 @@ def cron_story(background_tasks: BackgroundTasks):
 @app.api_route("/api/cron/reel", methods=["GET", "POST"])
 def cron_reel(background_tasks: BackgroundTasks):
     """Triggered every 30 minutes (half hour) by Vercel Cron or external scheduler."""
+    if os.getenv("ALLOW_REMOTE_CRON", "false").strip().lower() not in ("1", "true", "yes", "on"):
+        return JSONResponse(status_code=410, content={"ok": False, "error": "Remote cron disabled: the single local scheduler owns publishing (set ALLOW_REMOTE_CRON=true to re-enable)."})
     logger.info("Cron trigger received: Reel cycle (30m)")
     return trigger_scan(background_tasks, format_type="reel")
 
@@ -1295,21 +1479,23 @@ def cron_reel(background_tasks: BackgroundTasks):
 @app.api_route("/api/cron/post", methods=["GET", "POST"])
 def cron_post(background_tasks: BackgroundTasks):
     """Triggered every 1 hour (60m) by Vercel Cron or external scheduler."""
+    if os.getenv("ALLOW_REMOTE_CRON", "false").strip().lower() not in ("1", "true", "yes", "on"):
+        return JSONResponse(status_code=410, content={"ok": False, "error": "Remote cron disabled: the single local scheduler owns publishing (set ALLOW_REMOTE_CRON=true to re-enable)."})
     logger.info("Cron trigger received: Feed Post cycle (1h)")
     return trigger_scan(background_tasks, format_type="post")
 
 
 @app.post("/api/sidecar/toggle")
 def toggle_sidecar():
-    global sidecar_running, sidecar_thread
+    global sidecar_running
+    from src import scheduler
     if sidecar_running:
+        scheduler.stop()
         sidecar_running = False
-        return {"status": "stopped", "message": "Hourly sidecar stopped"}
-    else:
-        sidecar_running = True
-        sidecar_thread = threading.Thread(target=sidecar_worker, daemon=True)
-        sidecar_thread.start()
-        return {"status": "started", "message": f"Hourly sidecar started (Interval: {SCHEDULE_INTERVAL_HOURS}h)"}
+        return {"status": "stopped", "message": "Scheduler stopped"}
+    if _start_embedded_scheduler():
+        return {"status": "started", "message": "Scheduler started"}
+    return {"status": "unavailable", "message": "Another process already runs the scheduler"}
 
 
 @app.post("/api/posts/{post_id}/approve")
@@ -1367,6 +1553,20 @@ def api_discard_post(post_id: int, reason: str = "Discarded via Executive Studio
         return {"status": "discarded", "post_id": post_id}
 
 
+_SECRET_PATTERNS = (
+    (re.compile(r"(bot)\d{6,12}:[A-Za-z0-9_-]{20,}"), r"\1<redacted>"),
+    (re.compile(r"\b\d{6,12}:AA[A-Za-z0-9_-]{20,}"), "<redacted-telegram-token>"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1<redacted>"),
+    (re.compile(r"(?i)((?:access_token|refresh_token|api_key|apikey|client_secret|token|key)=)[^&\s\"']+"), r"\1<redacted>"),
+)
+
+
+def _redact_secrets(line: str) -> str:
+    for pat, repl in _SECRET_PATTERNS:
+        line = pat.sub(repl, line)
+    return line
+
+
 @app.get("/api/logs")
 def get_logs(lines: int = 50):
     from datetime import datetime
@@ -1385,7 +1585,7 @@ def get_logs(lines: int = 50):
             all_lines = [l.strip() for l in f.readlines() if l.strip()]
             if not all_lines:
                 return {"logs": default_logs}
-            return {"logs": all_lines[-lines:]}
+            return {"logs": [_redact_secrets(l) for l in all_lines[-lines:]]}
     except Exception as e:
         return {"logs": default_logs + [f"Error reading logs: {e}"]}
 
@@ -1401,13 +1601,18 @@ async def trigger_broadcast(payload: Dict[str, Any] = Body(default={})):
     force = payload.get("force", False)
 
     if force:
-        lock_path = root_dir / "storage" / ".cycle.lock"
-        if lock_path.exists():
-            try:
-                lock_path.unlink()
-                logger.info("Cycle lock force-cleared by studio API trigger.")
-            except Exception as e:
-                logger.warning(f"Failed to clear cycle lock during force trigger: {e}")
+        try:
+            lock_state = _release_cycle_lock_if_idle()
+        except Exception as e:
+            lock_state = "error"
+            logger.warning(f"Failed to clear cycle lock during force trigger: {e}")
+        if lock_state == "held":
+            raise HTTPException(
+                status_code=409,
+                detail="A broadcast cycle is actively running (cycle lock held); refusing to force a concurrent cycle.",
+            )
+        if lock_state == "cleared":
+            logger.info("Stale cycle lock cleared by studio API force trigger.")
 
     def run_broadcast_worker():
         try:
@@ -1429,15 +1634,17 @@ async def trigger_broadcast(payload: Dict[str, Any] = Body(default={})):
 
 @app.post("/api/lock/clear")
 def clear_lock_endpoint():
-    """Force release storage/.cycle.lock if present."""
-    lock_path = root_dir / "storage" / ".cycle.lock"
-    cleared = False
-    if lock_path.exists():
-        try:
-            lock_path.unlink()
-            cleared = True
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed to delete lock file: {e}")
+    """Release a stale storage/.cycle.lock; refuses (409) while a live process holds the fcntl lock."""
+    try:
+        state = _release_cycle_lock_if_idle()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to delete lock file: {e}")
+    if state == "held":
+        raise HTTPException(
+            status_code=409,
+            detail="Cycle lock is actively held by a running broadcast cycle; refusing to clear it.",
+        )
+    cleared = state == "cleared"
     return {
         "status": "cleared" if cleared else "not_found",
         "message": "Cycle lock file removed successfully." if cleared else "No cycle lock was active."
@@ -1807,6 +2014,8 @@ def api_execute_mcp_tool(payload: Dict[str, Any] = Body(...)):
             "latency_ms": latency_ms,
             "result": result_data,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1814,6 +2023,43 @@ def api_execute_mcp_tool(payload: Dict[str, Any] = Body(...)):
 # ---------------------------------------------------------------------------
 # Executive Management Studio UI (Single-Page App)
 # ---------------------------------------------------------------------------
+
+_DASHBOARD_AUTH_SHIM = """<script>
+/* Admin API key shim: attaches the operator's ADMIN_API_KEY (kept in this browser's
+   localStorage) to same-origin API calls and prompts once when the server answers 401/503. */
+(function () {
+  var KEY = 'aegis_admin_api_key';
+  var origFetch = window.fetch.bind(window);
+  function getKey() { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
+  function setKey(v) { try { localStorage.setItem(KEY, v); } catch (e) {} }
+  function sameOrigin(u) { try { return new URL(u, location.href).origin === location.origin; } catch (e) { return false; } }
+  function withKey(init, k) {
+    init = Object.assign({}, init || {});
+    var h = new Headers(init.headers || {});
+    if (k) h.set('X-API-Key', k);
+    init.headers = h;
+    return init;
+  }
+  window.fetch = async function (input, init) {
+    var url = (typeof input === 'string') ? input : (input && input.url) || '';
+    if (!sameOrigin(url)) return origFetch(input, init);
+    var res = await origFetch(input, withKey(init, getKey()));
+    if (res.status === 401 && !window.__aegisKeyPrompted) {
+      window.__aegisKeyPrompted = true;
+      var k = window.prompt('Admin API key required for this action (ADMIN_API_KEY):');
+      if (k) { setKey(k.trim()); window.__aegisKeyPrompted = false; res = await origFetch(input, withKey(init, k.trim())); }
+    }
+    return res;
+  };
+})();
+</script>"""
+
+
+def _inject_dashboard_auth_shim(page: str) -> str:
+    if "<head>" in page:
+        return page.replace("<head>", "<head>\n" + _DASHBOARD_AUTH_SHIM, 1)
+    return _DASHBOARD_AUTH_SHIM + page
+
 
 @app.get("/", response_class=HTMLResponse)
 @app.get("/studio", response_class=HTMLResponse)
@@ -1832,7 +2078,7 @@ def executive_studio_dashboard():
         if p.exists():
             try:
                 with open(p, "r", encoding="utf-8") as f:
-                    return HTMLResponse(content=f.read())
+                    return HTMLResponse(content=_inject_dashboard_auth_shim(f.read()))
             except Exception as e:
                 logger.warning(f"Could not load aegis_dashboard.html from {p}: {e}")
 
@@ -2965,13 +3211,13 @@ def executive_studio_dashboard():
         .replace('<span id="sidecarText">Sidecar: Idle</span>', f'<span id="sidecarText">{sidecar_btn_markup}</span>')
         .replace('<span id="agentStatusText" class="text-slate-300 font-mono">Agent: Idle (Listening)</span>', f'<span id="agentStatusText" class="text-slate-300 font-mono">{agent_pulse_text}</span>')
     )
-    return HTMLResponse(content=rendered_html)
+    return HTMLResponse(content=_inject_dashboard_auth_shim(rendered_html))
 
 
 if __name__ == "__main__":
     import uvicorn
     port = int(os.getenv("WEBHOOK_PORT", 8080))
-    host = os.getenv("WEBHOOK_HOST", "0.0.0.0")
+    host = os.getenv("WEBHOOK_HOST", "127.0.0.1")
     print(f"==================================================================")
     print(f"  AI TECH BROADCASTER — EXECUTIVE STUDIO & ANALYTICS ENGINE")
     print(f"  Access Dashboard at: http://localhost:{port}/")

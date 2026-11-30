@@ -49,8 +49,8 @@ CLOUDFLARE_R2_PUBLIC_URL=https://cdn.broadcaster.ai
 # Telegram HITL Verification Gate
 TELEGRAM_BOT_TOKEN=0000000000:AAExampleTelegramBotTokenHere
 TELEGRAM_CHAT_ID=-1001234567890
-TELEGRAM_WEBHOOK_SECRET=antigravity_hitl_cryptographic_hmac_secret_2026
-WEBHOOK_HOST=0.0.0.0
+TELEGRAM_WEBHOOK_SECRET=<generate a long random value: A-Z a-z 0-9 _ ->
+WEBHOOK_HOST=127.0.0.1
 WEBHOOK_PORT=8080
 WEBHOOK_PUBLIC_BASE_URL=https://your-domain-or-tunnel.ngrok.app
 
@@ -87,7 +87,7 @@ ngrok http 8080
 ```powershell
 $BOT_TOKEN = "YOUR_BOT_TOKEN"
 $WEBHOOK_URL = "https://your-domain.ngrok.app/telegram-webhook"
-$SECRET_TOKEN = "antigravity_hitl_cryptographic_hmac_secret_2026"
+$SECRET_TOKEN = "<your TELEGRAM_WEBHOOK_SECRET>"
 
 Invoke-RestMethod -Uri "https://api.telegram.org/bot$BOT_TOKEN/setWebhook" `
   -Method Post `

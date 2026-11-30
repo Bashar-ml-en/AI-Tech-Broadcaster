@@ -183,7 +183,9 @@ def tool_send_telegram_approval(
     }
 
     message_id = None
-    if TELEGRAM_BOT_TOKEN and "Example" not in TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+    from src.telegram_reply_gate import private_admin_chat_id
+    approval_chat = private_admin_chat_id()  # approval cards are internal: never a channel/group
+    if TELEGRAM_BOT_TOKEN and "Example" not in TELEGRAM_BOT_TOKEN and approval_chat:
         try:
             # Check if there is an actual local video or graphic file to attach directly
             media_file = None
@@ -200,7 +202,7 @@ def tool_send_telegram_approval(
                     with open(media_file, "rb") as vf:
                         files = {"video": (media_file.name, vf, "video/mp4")}
                         data = {
-                            "chat_id": TELEGRAM_CHAT_ID,
+                            "chat_id": approval_chat,
                             "caption": card_text[:1024],
                             "parse_mode": "Markdown",
                             "reply_markup": json.dumps(inline_keyboard)
@@ -235,7 +237,7 @@ def tool_send_telegram_approval(
                     with open(media_file, "rb") as pf:
                         files = {"photo": (media_file.name, pf, "image/png")}
                         data = {
-                            "chat_id": TELEGRAM_CHAT_ID,
+                            "chat_id": approval_chat,
                             "caption": card_text[:1024],
                             "parse_mode": "Markdown",
                             "reply_markup": json.dumps(inline_keyboard)
@@ -270,7 +272,7 @@ def tool_send_telegram_approval(
                 resp = httpx.post(
                     tg_url,
                     json={
-                        "chat_id": TELEGRAM_CHAT_ID,
+                        "chat_id": approval_chat,
                         "text": card_text,
                         "parse_mode": "Markdown",
                         "reply_markup": inline_keyboard
@@ -282,7 +284,7 @@ def tool_send_telegram_approval(
                     resp = httpx.post(
                         tg_url,
                         json={
-                            "chat_id": TELEGRAM_CHAT_ID,
+                            "chat_id": approval_chat,
                             "text": clean_text,
                             "reply_markup": inline_keyboard
                         },

@@ -3,6 +3,7 @@ Swarm Coordinator & Specialized Agents for AI Tech Broadcaster
 Implements decoupled agent roles for harvesting, editorial scripting, synthesis, QA, and dispatch.
 """
 
+import os
 import logging
 from typing import Dict, Any, List, Optional
 from pathlib import Path
@@ -69,16 +70,15 @@ class EditorialAgent(BaseAgent):
         briefs = route_format_briefs(script, selected, format_target=target_format)
         brief = briefs.get(target_format) or briefs.get("reel")
 
-        # Assign rotating aesthetic theme style
-        hl_lower = (selected.get("headline") or "").lower()
-        if any(k in hl_lower for k in ("weights", "open source", "github", "release", "model", "llama", "deepseek", "qwen", "code")):
-            style = "cyberpunk"
-        elif any(k in hl_lower for k in ("benchmark", "paper", "arxiv", "evaluation", "score", "reasoning", "swe-bench")):
-            style = "minimalist"
-        elif any(k in hl_lower for k in ("antitrust", "lawsuit", "regulation", "acquisition", "billion", "revenue", "policy", "scandal")):
-            style = "news_desk"
-        else:
-            style = "keynote"
+        from src.style_rotator import pick_style
+
+        dry_run = bool(payload.get("dry_run", False))
+        style = pick_style(
+            platform=payload.get("platform", "instagram"),
+            format_type=target_format,
+            db_path=payload.get("db_path"),
+            record=not dry_run,
+        )
 
         if brief and isinstance(brief, dict):
             brief["style"] = style
@@ -145,6 +145,83 @@ class DistributionAgent(BaseAgent):
         }
 
 
+class CommunityManagerAgent(BaseAgent):
+    """Responsible for comment ingestion, @Eraof_Ai brand-voice drafting, and Telegram approval queuing."""
+
+    def __init__(self):
+        super().__init__(name="CommunityManagerAgent", role="Brand-Voice Community Engagement Manager")
+
+    def run(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        from src.community_engine import ingest_and_queue_comments
+        from src.telegram_reply_gate import send_pending_reply_cards
+
+        db_path = payload.get("db_path")
+        allow_simulated = bool(payload.get("allow_simulated", False))
+        limit_posts = int(payload.get("limit_posts", 20))
+        send_cards = bool(payload.get("send_cards", True))
+        card_limit = int(payload.get("card_limit", 5))
+        client = payload.get("client")
+
+        ingest_res = ingest_and_queue_comments(
+            db_path=db_path,
+            allow_simulated=allow_simulated,
+            limit_posts=limit_posts,
+            client=client,
+        )
+
+        cards: List[Dict[str, Any]] = []
+        if send_cards:
+            cards = send_pending_reply_cards(
+                db_path=db_path,
+                limit=card_limit,
+                chat_id=payload.get("chat_id"),
+                bot_token=payload.get("bot_token"),
+                client=client,
+            )
+
+        return {
+            "mode": os.getenv("COMMUNITY_MODE", "telegram_approval"),
+            "ingest_summary": ingest_res,
+            "queued": ingest_res.get("queued", 0),
+            "cards_sent": len([c for c in cards if c.get("ok")]),
+            "cards": cards,
+        }
+
+
+class InsightsAgent(BaseAgent):
+    """Responsible for collecting live platform post metrics and feeding self-repair lessons."""
+
+    def __init__(self):
+        super().__init__(name="InsightsAgent", role="Live Audience Insights & Self-Repair Analyst")
+
+    def run(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        from src.insights_collector import collect_recent_insights
+        from src.repair_engine import run_repair_cycle
+
+        days = int(payload.get("days", 7))
+        db_path = payload.get("db_path")
+        publish_mode = payload.get("publish_mode")
+        run_repair = bool(payload.get("run_repair", True))
+        client = payload.get("client")
+
+        insights_res = collect_recent_insights(
+            days=days,
+            db_path=db_path,
+            publish_mode=publish_mode,
+            client=client,
+        )
+
+        repair_res: Optional[Dict[str, Any]] = None
+        if run_repair:
+            repair_res = run_repair_cycle(db_path=db_path) if db_path is not None else run_repair_cycle()
+
+        return {
+            "insights": insights_res,
+            "metrics_written": insights_res.get("metrics_written", 0),
+            "repair": repair_res,
+        }
+
+
 class SwarmCoordinator:
     """Orchestrates multi-agent execution pipeline across specialized agents."""
 
@@ -153,6 +230,8 @@ class SwarmCoordinator:
         self.editorial_agent = EditorialAgent()
         self.quality_agent = QualityAuditorAgent()
         self.distribution_agent = DistributionAgent()
+        self.community_agent = CommunityManagerAgent()
+        self.insights_agent = InsightsAgent()
 
     def get_swarm_status(self) -> Dict[str, Any]:
         """Collect status telemetry across all swarm agents."""
@@ -161,4 +240,6 @@ class SwarmCoordinator:
             "editorial": self.editorial_agent.get_status(),
             "quality": self.quality_agent.get_status(),
             "distribution": self.distribution_agent.get_status(),
+            "community": self.community_agent.get_status(),
+            "insights": self.insights_agent.get_status(),
         }
