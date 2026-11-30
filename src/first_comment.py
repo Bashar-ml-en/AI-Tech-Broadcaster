@@ -55,6 +55,25 @@ def _threads(media_id: str, text: str, client: httpx.Client) -> str:
     return "first_comment:ok" if pub.status_code == 200 else f"first_comment:http_{pub.status_code}"
 
 
+def label_facebook_ai(result: Dict[str, Any], client: Optional[httpx.Client] = None) -> Optional[str]:
+    """Facebook documents is_ai_generated only for editing an existing post (Graph v27.0+). Best effort."""
+    if result.get("status") != "published" or result.get("mode") != "live" or not result.get("remote_id"):
+        return None
+    token = os.getenv("META_PAGE_ACCESS_TOKEN", "").strip()
+    if not token:
+        return None
+    http = client or httpx.Client(timeout=20)
+    try:
+        r = http.post(f"https://graph.facebook.com/v27.0/{result['remote_id']}",
+                      data={"is_ai_generated": "true", "access_token": token})
+        return "ai_label:ok" if r.status_code == 200 else f"ai_label:http_{r.status_code}"
+    except httpx.HTTPError:
+        return "ai_label:error"
+    finally:
+        if client is None:
+            http.close()
+
+
 def post_first_comment(platform: str, result: Dict[str, Any], post_record: Dict[str, Any],
                        client: Optional[httpx.Client] = None) -> Optional[str]:
     """If `result` is a live publish and a first comment is defined, post it. Returns a status note."""

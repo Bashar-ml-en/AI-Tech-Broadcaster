@@ -80,6 +80,9 @@ class PlatformAdapter:
         try:  # link-in-first-comment for platforms whose captions are link-free
             from src.first_comment import post_first_comment
             note = post_first_comment(self.name, dict(result or {}), post_record)
+            if self.name == "facebook":
+                from src.first_comment import label_facebook_ai
+                note = " ".join(x for x in (note, label_facebook_ai(dict(result or {}))) if x)
             if note and isinstance(result, dict):
                 result["note"] = f"{result.get('note') or ''} {note}".strip()
         except Exception:  # never let the comment affect the publish result

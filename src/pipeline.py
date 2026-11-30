@@ -1523,6 +1523,9 @@ def execute_broadcast_cycle(
         if not llm_client.is_configured() and not llm_client.allow_template_fallback():
             logger.error("Broadcast cycle skipped: no LLM configured (set GEMINI_API_KEY). Failing closed; nothing published.")
             return {"status": "llm_unavailable", "message": "No LLM configured; refusing to publish template content."}
+        if llm_client.is_configured() and llm_client.quota_blocked_until() and not llm_client.allow_template_fallback():
+            logger.error("Broadcast cycle skipped: the AI provider's daily quota is used up. Nothing published.")
+            return {"status": "llm_quota_exhausted", "message": "Daily AI quota used up; retrying after it resets."}
         logger.info("=== STARTING 5-STAGE AUTONOMOUS BROADCAST CYCLE (target_format=%s) ===", target_format)
         # The breaking-news fast lane hands over specific, already-ranked official signals.
         candidates = list(candidates_override) if candidates_override else harvest_candidate_stories()
@@ -1532,12 +1535,22 @@ def execute_broadcast_cycle(
             return None
 
         # Stage 1: Curator Scoring & Deduplication Check
+        # AI-call budget: stories the editor or fast lane already chose need no scoring, and
+        # otherwise only the best-ranked few are scored (it used to score every candidate).
         curated_candidates = []
+        scored = 0
+        curator_limit = int(os.getenv("CURATOR_LLM_LIMIT", "3"))
         for cand in candidates:
+            if not candidates_override and scored >= curator_limit:
+                break
             if is_already_covered(cand["url"], cand["headline"]):
                 continue
-
-            scoring_res = score_story_curation(cand["headline"], cand.get("summary", ""), cand["url"])
+            scored += 1
+            if candidates_override:
+                scoring_res = {"scores": {"total": 30}, "qualifies": True,
+                               "justification": "selected by the editor plan / breaking-news lane"}
+            else:
+                scoring_res = score_story_curation(cand["headline"], cand.get("summary", ""), cand["url"])
             scores = scoring_res.get("scores", {})
             total_score = scores.get("total", 0)
             logger.info("Curator Score for '%s': %s/40 (Qualifies: %s)", cand["headline"][:50], total_score, scoring_res.get("qualifies", False))

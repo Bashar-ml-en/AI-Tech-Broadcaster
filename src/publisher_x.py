@@ -391,6 +391,7 @@ def publish_to_x(
         tweet_payload: Dict[str, Any] = {"text": primary_text}
         if media_id:
             tweet_payload["media"] = {"media_ids": [media_id]}
+            tweet_payload["made_with_ai"] = True  # official X API disclosure for AI media
 
         headers = {"Content-Type": "application/json"}
         if X_API_KEY and X_ACCESS_TOKEN:

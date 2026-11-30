@@ -52,3 +52,4 @@ storage/reports/
 # Secret-bearing env backups
 config/.env.*
 !config/.env.example
+storage/llm_quota.json

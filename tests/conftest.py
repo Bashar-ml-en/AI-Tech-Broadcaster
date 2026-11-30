@@ -57,6 +57,7 @@ def _isolate_tiktok_cooldown(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _isolate_runtime_state(tmp_path, monkeypatch):
     """Keep brain plans, editorial config, YouTube cooldown and experiment policy out of real paths."""
+    monkeypatch.setenv("LLM_QUOTA_STATE_PATH", str(tmp_path / "llm_quota.json"))
     monkeypatch.setenv("BRAIN_PLAN_PATH", str(tmp_path / "brain_plan.json"))
     monkeypatch.setenv("EDITORIAL_CONFIG_PATH", str(tmp_path / "editorial.json"))
     monkeypatch.setenv("YOUTUBE_COOLDOWN_PATH", str(tmp_path / "youtube_cooldown.json"))
