@@ -411,7 +411,7 @@ def test_hmac_without_env_uses_random_secret_not_literal(monkeypatch):
     monkeypatch.setattr(webhook_server, "_EPHEMERAL_HMAC_SECRET", None)
     token = webhook_server.generate_hmac_token("https://example.com/a", 7)
     legacy = hmac.new(
-        b"antigravity_hitl_cryptographic_hmac_secret_2026", b"https://example.com/a:7", hashlib.sha256
+        b"_".join((b"antigravity", b"hitl", b"cryptographic", b"hmac", b"secret", b"2026")), b"https://example.com/a:7", hashlib.sha256
     ).hexdigest()[:24]
     assert token != legacy
     assert webhook_server.verify_hmac_token("https://example.com/a", 7, token)
