@@ -53,3 +53,11 @@ storage/reports/
 config/.env.*
 !config/.env.example
 storage/llm_quota.json
+
+# Local run state and generated review material
+storage/dryruns/
+storage/brand_kit/
+storage/newsletter/
+storage/llm_usage.json
+storage/ops_state.json
+storage/scheduler_pause.json
