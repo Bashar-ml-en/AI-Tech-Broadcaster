@@ -1257,8 +1257,37 @@ def get_analytics_summary():
     }
 
 
+@app.get("/privacy", response_class=HTMLResponse)
+def privacy_policy():
+    from src import public_pages
+    return HTMLResponse(public_pages.privacy_page())
+
+
+@app.get("/terms", response_class=HTMLResponse)
+def terms_of_service():
+    from src import public_pages
+    return HTMLResponse(public_pages.terms_page())
+
+
+@app.get("/data-deletion", response_class=HTMLResponse)
+def data_deletion():
+    from src import public_pages
+    return HTMLResponse(public_pages.data_deletion_page())
+
+
+@app.get("/links", response_class=HTMLResponse)
+def link_in_bio():
+    from src import public_pages
+    return HTMLResponse(public_pages.links_page())
+
+
+# Internal columns never served by the public listing.
+PRIVATE_POST_FIELDS = frozenset({"verification_token", "post_payload", "notes", "last_error", "content_hash"})
+
+
 @app.get("/api/posts")
-def get_posts(status: Optional[str] = Query(None), category: Optional[str] = Query(None)):
+def get_posts(status: Optional[str] = Query(None), category: Optional[str] = Query(None),
+              limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0)):
     with get_db_connection() as conn:
         query = "SELECT * FROM posts WHERE 1=1"
         params = []
@@ -1272,10 +1301,10 @@ def get_posts(status: Optional[str] = Query(None), category: Optional[str] = Que
                 query += " AND format_type = 'story'"
             elif category == "post":
                 query += " AND format_type IN ('post', 'image', 'text_image', 'graphic')"
-        query += " ORDER BY id DESC"
-        rows = conn.execute(query, params).fetchall()
-        # Public listing: never expose the HMAC approval token for each post.
-        return [{k: v for k, v in dict(r).items() if k != "verification_token"} for r in rows]
+        query += " ORDER BY id DESC LIMIT ? OFFSET ?"
+        rows = conn.execute(query, params + [limit, offset]).fetchall()
+        # Public listing: paginated, without approval tokens or internal payloads.
+        return [{k: v for k, v in dict(r).items() if k not in PRIVATE_POST_FIELDS} for r in rows]
 
 
 @app.get("/api/posts/{post_id}/verify-social")

@@ -31,7 +31,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 PASS, WARN, FAIL, INFO = "PASS", "WARN", "FAIL", "INFO"
-AREAS = ["safety", "engine", "accounts", "growth", "income", "delivery"]
+AREAS = ["safety", "engine", "prep", "accounts", "growth", "income", "delivery"]
+# Areas that must have no FAIL before any account is connected.
+GATE_AREAS = ("safety", "engine", "prep")
 LIVE_SITE = "https://ai-tech-broadcaster.vercel.app"
 KNOWN_PLATFORMS = {"facebook", "instagram", "threads", "tiktok", "x", "youtube"}
 
@@ -120,6 +122,16 @@ def safety_checks(env: Dict[str, str], root: Path) -> List[Check]:
     else:
         out.append(Check("safety", "Test network block", FAIL, "tests/_netguard is missing", "Restore it before running tests"))
 
+    try:
+        import inspect
+        from src import platform_registry
+        guarded = "live_publishing_allowed" in inspect.getsource(platform_registry.PlatformAdapter.publish)
+    except Exception:  # noqa: BLE001
+        guarded = False
+    out.append(Check("safety", "Kill switch", PASS if guarded else FAIL,
+                     "Every platform publish goes through the PUBLISH_MODE kill switch" if guarded
+                     else "Platform registry is missing the kill switch", "" if guarded else "Restore it before anything runs"))
+
     if env.get("__DUPLICATES__"):
         out.append(Check("safety", "Duplicate .env keys", WARN, f"Set twice (last one wins): {env['__DUPLICATES__']}",
                          "Keep one line per key"))
@@ -137,6 +149,14 @@ def engine_checks(env: Dict[str, str], root: Path) -> List[Check]:
     else:
         out.append(Check("engine", "Gemini key", FAIL, "GEMINI_API_KEY missing: nothing can be written (fails closed)",
                          "Add the key to config/.env"))
+    try:
+        from src import llm_client
+        limit = int(env.get("LLM_DAILY_CALL_LIMIT", "150") or 150)
+        out.append(Check("engine", "AI call budget", PASS if limit else WARN,
+                         f"cap {limit or 'OFF'} calls/day; {llm_client.calls_today()} used today",
+                         "" if limit else "Set LLM_DAILY_CALL_LIMIT so a bug cannot run up the bill"))
+    except Exception:  # noqa: BLE001
+        pass
     q = root / "storage" / "llm_quota.json"
     if q.exists():
         try:
@@ -217,10 +237,6 @@ def account_checks(env: Dict[str, str], online: bool, root: Path) -> List[Check]
         else:
             out.append(Check("accounts", label, FAIL if on else WARN, "not connected", needs[name]))
 
-    tg = results.get("telegram") or {}
-    out.append(Check("accounts", "Telegram channel", INFO if tg.get("configured") else WARN,
-                     f"{env.get('TELEGRAM_CHANNEL_ID') or 'no channel'} {'(bot token set)' if tg.get('configured') else '(no bot token)'}"
-                     "; this is the existing channel, decide whether it stays the brand channel"))
     return out
 
 
@@ -253,26 +269,87 @@ def growth_checks(env: Dict[str, str], root: Path) -> List[Check]:
     return out
 
 
+# ----------------------------------------------------------------------- prep
+def prep_checks(env: Dict[str, str], online: bool, root: Path, r2_probe: bool = False,
+                fetch: Optional[Callable[[str, str], int]] = None) -> List[Check]:
+    """Everything that must exist before the first new account is connected."""
+    out: List[Check] = []
+    chan = env.get("TELEGRAM_CHANNEL_ID", "").strip()
+    if chan.lower() in ("@eraof_ai", "@eraof_ai20") or not chan:
+        out.append(Check("prep", "New Telegram channel", FAIL, f"TELEGRAM_CHANNEL_ID is {chan or 'unset'} (the retired channel)",
+                         "Create the new channel, add the bot as admin, set TELEGRAM_CHANNEL_ID"))
+    elif online:
+        from src import telegram_setup as ts
+        st = ts.channel_status(chan, env.get("TELEGRAM_BOT_TOKEN"))
+        ok = st.get("ok") and st.get("bot_can_post")
+        out.append(Check("prep", "New Telegram channel", PASS if ok else FAIL,
+                         f"{st.get('channel_title') or chan}: bot can post" if ok else str(st.get("error") or "bot is not an admin with posting rights"),
+                         "" if ok else "Add the bot as channel admin with 'Post messages'"))
+        wh = ts.webhook_info(env.get("TELEGRAM_BOT_TOKEN"))
+        out.append(Check("prep", "Telegram buttons (polling)", PASS if wh.get("ok") and not wh.get("webhook_set") else FAIL,
+                         "no webhook: the local scheduler receives buttons" if wh.get("ok") and not wh.get("webhook_set")
+                         else f"webhook still set ({wh.get('url_host') or wh.get('error')})",
+                         "" if wh.get("ok") and not wh.get("webhook_set") else "manage.py telegram-setup --delete-webhook"))
+    else:
+        out.append(Check("prep", "New Telegram channel", INFO, f"{chan} set; run --online to check the bot can post"))
+
+    try:
+        from src import dryrun
+        passes = dryrun.latest_passes(root / "storage" / "dryruns")
+    except Exception:  # noqa: BLE001
+        passes = {}
+    for fmt in ("reel", "post", "story"):
+        run = passes.get(fmt)
+        out.append(Check("prep", f"Dry run: {fmt}", PASS if run else FAIL,
+                         f"passed in run {run} (review its index.html)" if run else "no passing dry run in the last 7 days",
+                         "" if run else f"manage.py dryrun --format {fmt}"))
+
+    if r2_probe:
+        from src import r2_storage
+        res = r2_storage.probe_r2()
+        ok = res.get("uploaded") and res.get("public_ok") and res.get("cleaned_up")
+        out.append(Check("prep", "R2 upload + public URL", PASS if ok else FAIL,
+                         "test image uploaded, served publicly, deleted" if ok else str(res.get("error") or res),
+                         "" if ok else "Fix the R2 keys / public bucket URL"))
+
+    kit = root / "storage" / "brand_kit"
+    have_kit = (kit / "profiles.md").exists() and (kit / "avatar_1080.png").exists()
+    out.append(Check("prep", "Brand kit", PASS if have_kit else FAIL,
+                     "images + bios ready in storage/brand_kit" if have_kit else "not built", "" if have_kit else "manage.py brand-kit"))
+
+    plist = Path.home() / "Library" / "LaunchAgents"
+    old = (plist / "com.eraofai.broadcaster.plist").exists()
+    out.append(Check("prep", "Service definition", WARN if old else PASS,
+                     "old com.eraofai.broadcaster.plist still installed (runs the legacy pipeline)" if old
+                     else "scripts/ai.tech.broadcaster.plist runs `manage.py run`",
+                     "Remove ~/Library/LaunchAgents/com.eraofai.broadcaster.plist; use scripts/setup_daemon.sh install later" if old else ""))
+
+    if online:
+        get = fetch or _http_status
+        for path in ("/privacy", "/terms", "/data-deletion", "/links"):
+            code = get("GET", LIVE_SITE + path)
+            out.append(Check("prep", f"Live page {path}", PASS if code == 200 else FAIL, f"GET {path} -> {code}",
+                             "" if code == 200 else "Push to main so Vercel deploys the new pages"))
+    return out
+
+
 # --------------------------------------------------------------------- income
 def income_checks(env: Dict[str, str], root: Path) -> List[Check]:
-    src = "\n".join(p.read_text(errors="ignore").lower() for p in (root / "src").rglob("*.py"))
-
-    def has(*words: str) -> bool:
-        return any(w in src for w in words)
-
-    rows = [
-        ("Email list / newsletter", has("beehiiv", "convertkit", "mailchimp", "buttondown", "newsletter_signup"),
-         "Owned audience: daily/weekly AI brief by email (Beehiiv or Buttondown) linked from every bio"),
-        ("Link-in-bio landing page", has("link_in_bio", "landing_page"),
-         "One page with newsletter signup, top posts and sponsor slot; use the Vercel site"),
-        ("Affiliate links", has("affiliate", "utm_source=eraofai"),
-         "Disclosed affiliate links for AI tools you cover (needs per-program approval)"),
-        ("Sponsorship / media kit", has("media_kit", "sponsor_slot"),
-         "Auto-generated media kit from real KPIs once there is an audience"),
-    ]
-    out = [Check("income", n, PASS if ok else FAIL, "built" if ok else "not built", "" if ok else fix) for n, ok, fix in rows]
-    out.append(Check("income", "Platform payouts", INFO,
-                     "Depend on audience size and each platform's program rules; nothing to build, only to qualify"))
+    out: List[Check] = []
+    built = (root / "src" / "newsletter.py").exists() and (root / "src" / "public_pages.py").exists()
+    out.append(Check("income", "Newsletter + link page (code)", PASS if built else FAIL,
+                     "weekly digest builder and /links page exist" if built else "missing"))
+    nl = env.get("NEWSLETTER_URL", "").startswith("https://") or env.get("NEWSLETTER_EMBED_URL", "").startswith("https://")
+    out.append(Check("income", "Beehiiv publication", PASS if nl else FAIL,
+                     "NEWSLETTER_URL set" if nl else "no Beehiiv URL yet",
+                     "" if nl else "Create the Beehiiv publication; put its subscribe URL in NEWSLETTER_URL (Vercel + .env)"))
+    email = bool(env.get("CONTACT_EMAIL", "").strip())
+    out.append(Check("income", "Contact email", PASS if email else WARN,
+                     "set (legal pages + sponsors)" if email else "CONTACT_EMAIL not set; legal pages fall back to 'message us'",
+                     "" if email else "Add a brand email (also needed for the Meta/TikTok app reviews)"))
+    for name, fix in (("Affiliate links", "Later: disclosed links for tools you cover (per-program approval)"),
+                      ("Sponsorship / media kit", "Later: auto media kit from real KPIs once there is an audience")):
+        out.append(Check("income", name, WARN, "not built yet (needs an audience first)", fix))
     return out
 
 
@@ -329,9 +406,10 @@ def _git(root: Path, *args: str) -> str:
 
 
 def run(root: Path = ROOT, online: bool = False, run_tests: bool = False,
-        env: Optional[Dict[str, str]] = None) -> List[Check]:
+        env: Optional[Dict[str, str]] = None, r2_probe: bool = False) -> List[Check]:
     env = env if env is not None else read_env(root / "config" / ".env")
-    return (safety_checks(env, root) + engine_checks(env, root) + account_checks(env, online, root)
+    return (safety_checks(env, root) + engine_checks(env, root) + prep_checks(env, online, root, r2_probe)
+            + account_checks(env, online, root)
             + growth_checks(env, root) + income_checks(env, root) + delivery_checks(env, online, root, run_tests))
 
 
@@ -345,15 +423,23 @@ def score(checks: List[Check]) -> Dict[str, str]:
     return out
 
 
+def gate(checks: List[Check]) -> List[Check]:
+    """Blocking items before connecting accounts: every FAIL in the gate areas."""
+    return [c for c in checks if c.area in GATE_AREAS and c.status == FAIL]
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--online", action="store_true", help="add read-only network checks")
     ap.add_argument("--tests", action="store_true", help="also run the test suite")
+    ap.add_argument("--r2-probe", action="store_true", help="upload, check and delete a tiny test image on R2")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
-    checks = run(online=args.online, run_tests=args.tests)
+    checks = run(online=args.online, run_tests=args.tests, r2_probe=args.r2_probe)
+    blockers = gate(checks)
     if args.json:
-        print(json.dumps({"checks": [asdict(c) for c in checks], "score": score(checks)}, indent=2))
+        print(json.dumps({"checks": [asdict(c) for c in checks], "score": score(checks),
+                          "ready_to_connect_accounts": not blockers and args.online}, indent=2))
     else:
         icon = {PASS: "✅", WARN: "⚠️ ", FAIL: "❌", INFO: "ℹ️ "}
         for area in AREAS:
@@ -364,6 +450,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if c.fix and c.status in (FAIL, WARN):
                     print(f"     → {c.fix}")
         print("\nScore (passed/scored): " + ", ".join(f"{k} {v}" for k, v in score(checks).items()))
+        if not args.online:
+            print("READY TO CONNECT ACCOUNTS: unknown (run with --online --r2-probe)")
+        elif blockers:
+            print(f"READY TO CONNECT ACCOUNTS: NO, {len(blockers)} blocking item(s): " + "; ".join(c.name for c in blockers))
+        else:
+            print("READY TO CONNECT ACCOUNTS: YES")
     return 1 if any(c.area == "safety" and c.status == FAIL for c in checks) else 0
 
 

@@ -68,3 +68,57 @@ def test_report_never_contains_secret_values(tmp_path, capsys, monkeypatch):
     checks = vr.run(online=False, env=env)
     assert secret not in repr(checks)
     assert set(vr.score(checks)) <= set(vr.AREAS)
+
+
+def test_r2_probe_reports_each_stage(monkeypatch):
+    from src import r2_storage as r2
+    monkeypatch.setattr(r2, "is_r2_configured", lambda: True)
+    monkeypatch.setattr(r2, "PUBLIC_URL", "https://pub-x.r2.dev")
+    monkeypatch.setattr(r2, "SECRET_ACCESS_KEY", "supersecretvalue123")
+    calls = []
+
+    class S3:
+        def put_object(self, **kw):
+            calls.append(("put", kw["Key"], kw["ContentType"]))
+
+        def delete_object(self, **kw):
+            calls.append(("delete", kw["Key"]))
+
+    ok = r2.probe_r2(client=S3(), verify=lambda url: url.startswith("https://pub-x.r2.dev/_probe/"))
+    assert ok["uploaded"] and ok["public_ok"] and ok["cleaned_up"] and "error" not in ok
+    assert [c[0] for c in calls] == ["put", "delete"] and calls[0][2] == "image/jpeg"
+
+    bad = r2.probe_r2(client=S3(), verify=lambda url: False)
+    assert bad["uploaded"] and not bad["public_ok"] and bad["cleaned_up"] and "public access" in bad["error"]
+
+    class Broken(S3):
+        def put_object(self, **kw):
+            raise RuntimeError("denied for supersecretvalue123")
+    err = r2.probe_r2(client=Broken())
+    assert not err["uploaded"] and "supersecretvalue123" not in err["error"]
+
+
+def test_r2_probe_refuses_website_url(monkeypatch):
+    from src import r2_storage as r2
+    monkeypatch.setattr(r2, "is_r2_configured", lambda: True)
+    monkeypatch.setattr(r2, "PUBLIC_URL", "https://ai-tech-broadcaster.vercel.app")
+    assert "website" in r2.probe_r2(client=object())["error"]
+
+
+def test_gate_blocks_on_retired_channel_and_missing_dry_runs(tmp_path):
+    checks = vr.prep_checks({"TELEGRAM_CHANNEL_ID": "@Eraof_Ai"}, False, tmp_path)
+    names = {c.name for c in vr.gate(checks)}
+    assert "New Telegram channel" in names and "Dry run: reel" in names and "Brand kit" in names
+
+
+def test_live_pages_checked_with_get_only():
+    seen = []
+    # Empty channel id skips the Telegram calls; only the page fetches run.
+    pages = [c for c in vr.prep_checks({"TELEGRAM_CHANNEL_ID": ""}, True, ROOT,
+                                       fetch=lambda m, u: seen.append(m) or 200)
+             if c.name.startswith("Live page")]
+    assert len(pages) == 4 and all(c.status == "PASS" for c in pages) and set(seen) == {"GET"}
+
+
+def test_kill_switch_check_passes_on_this_code():
+    assert {c.name: c for c in vr.safety_checks({}, ROOT)}["Kill switch"].status == "PASS"

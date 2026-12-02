@@ -481,6 +481,93 @@ def cmd_repair():
         print(f"     ↳ {c_cyan}Rationale:{c_reset} {r.get('rationale')} (Confidence: {r.get('confidence')})\n")
 
 
+def cmd_pause(reason: str) -> int:
+    from src import ops
+    ops.pause(reason or "paused by hand", by="manual")
+    print("Publishing paused. The running scheduler stops planning and posting on its next tick.")
+    return 0
+
+
+def cmd_resume() -> int:
+    from src import ops
+    ops.resume()
+    print("Publishing resumed (failure counter reset).")
+    return 0
+
+
+def cmd_digest(include_simulated: bool = False, notify: bool = False) -> int:
+    """Build this week's newsletter issue from published posts (Markdown + HTML for Beehiiv)."""
+    from src import newsletter
+    res = newsletter.build_weekly(include_simulated=include_simulated, notify=notify)
+    if res["status"] != "ok":
+        print("No published posts in the last 7 days; nothing to send.")
+        return 1
+    print(f"{res['title']}\n  {res['markdown']}\n  {res['html']}")
+    return 0
+
+
+def cmd_brand_kit() -> int:
+    """Write profile images, banners and the copy-paste bio sheet for the new accounts."""
+    from src import brand_kit
+    problems = brand_kit.limit_problems(brand_kit.profiles())
+    written = brand_kit.build()
+    for k, v in written.items():
+        print(f"  {k:16} {v}")
+    if problems:
+        print(f"Over the character limit: {problems}")
+    return 1 if problems else 0
+
+
+def cmd_dryrun(fmt: str = "all", url: Optional[str] = None) -> int:
+    """Run the real content cycle on one official story; publish nothing; write a review page."""
+    from src import dryrun
+    print(f"Dry run ({fmt}): forcing simulate, throwaway databases. This calls Gemini (~6-8 calls per format)...")
+    summary = dryrun.launch(fmt, url)
+    for f, v in (summary.get("formats") or {}).items():
+        print(f"  {f:6} {'PASS' if v['passed'] else 'FAIL'}" + ("" if v["passed"] else f"  ({'; '.join(v['problems'])})"))
+    if summary.get("error"):
+        print(f"  error: {summary['error']}")
+    print(f"Review page: {summary.get('index') or summary.get('run_dir')}")
+    return 0 if summary.get("ok") else 1
+
+
+def cmd_telegram_setup(delete_webhook: bool = False, whoami: bool = False) -> int:
+    """Check the brand channel, the bot's rights and the webhook. Never posts anything."""
+    from src import telegram_setup as ts
+    if whoami:
+        res = ts.latest_private_sender()
+        if res.get("ok"):
+            print(f"Your Telegram user id: {res['user_id']} ({res.get('first_name', '')})")
+            print(f"Put this in config/.env:  TELEGRAM_ADMIN_IDS={res['user_id']}")
+            return 0
+        print(f"Could not find it: {res.get('error')}")
+        return 1
+    if delete_webhook:
+        res = ts.delete_webhook()
+        print("Webhook removed: the local scheduler now receives buttons by polling." if res.get("ok")
+              else f"Could not remove the webhook: {res.get('error')}")
+        return 0 if res.get("ok") else 1
+    ok = True
+    ch = ts.channel_status()
+    if ch.get("ok"):
+        print(f"Channel: {ch.get('channel_title')} (@{ch.get('username') or 'private'}, {ch.get('channel_type')})")
+        print(f"Bot @{ch.get('bot')}: {ch.get('bot_status')}, can post: {'yes' if ch.get('bot_can_post') else 'NO'}")
+        ok = ok and bool(ch.get("bot_can_post"))
+    else:
+        print(f"Channel: {ch.get('error')}")
+        ok = False
+    wh = ts.webhook_info()
+    if wh.get("ok"):
+        print(f"Webhook: {'SET on ' + wh['url_host'] + ' (run --delete-webhook)' if wh['webhook_set'] else 'not set (polling works)'}")
+        ok = ok and not wh["webhook_set"]
+    else:
+        print(f"Webhook: {wh.get('error')}")
+        ok = False
+    admins = os.getenv("TELEGRAM_ADMIN_IDS", "").strip()
+    print(f"Admin ids: {admins or 'NOT SET (send /start to the bot, then run: manage.py telegram-setup --whoami)'}")
+    return 0 if ok and admins else 1
+
+
 def cmd_tiktok_auth(
     code: Optional[str] = None,
     redirect_uri: Optional[str] = None,
@@ -966,6 +1053,19 @@ def build_parser() -> argparse.ArgumentParser:
     cont_parser = subparsers.add_parser("run-continuous", help="Run continuous autonomous background loop")
     cont_parser.add_argument("--interval", type=int, default=1, help="Interval in hours (default: 1)")
     subparsers.add_parser("telegram-id", help="Auto-detect Telegram Chat ID from incoming message")
+    pause_parser = subparsers.add_parser("pause", help="Stop all planning and publishing (data jobs keep running)")
+    pause_parser.add_argument("reason", nargs="?", default="")
+    subparsers.add_parser("resume", help="Resume publishing after a pause")
+    dig_parser = subparsers.add_parser("digest", help="Build the weekly newsletter issue for Beehiiv")
+    dig_parser.add_argument("--include-simulated", action="store_true", help="Preview with simulated posts")
+    dig_parser.add_argument("--notify", action="store_true", help="Tell the admin's private Telegram chat")
+    subparsers.add_parser("brand-kit", help="Build profile images, banners and bios for the new accounts")
+    dry_parser = subparsers.add_parser("dryrun", help="Run one real story end-to-end in simulate mode and build a review page")
+    dry_parser.add_argument("--format", choices=["reel", "post", "story", "all"], default="all")
+    dry_parser.add_argument("--url", help="Official article URL from `manage.py sources` (default: top fresh story)")
+    tgs_parser = subparsers.add_parser("telegram-setup", help="Check brand channel, bot rights and webhook (never posts)")
+    tgs_parser.add_argument("--delete-webhook", action="store_true", help="Remove the Vercel webhook so local polling works")
+    tgs_parser.add_argument("--whoami", action="store_true", help="Show your numeric id after you send /start to the bot")
 
     tk_parser = subparsers.add_parser("tiktok-auth", help="TikTok OAuth v2 authorization & token exchange")
     tk_parser.add_argument("--code", type=str, help="Authorization code returned by TikTok redirect")
@@ -1030,6 +1130,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         cmd_review()
     elif args.command == "run":
         from src import scheduler
+        if os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_ADMIN_IDS", "").strip():
+            # Approval buttons and admin commands arrive by polling (no webhook needed).
+            import threading
+            from src.webhook_server import telegram_polling_worker
+            threading.Thread(target=telegram_polling_worker, name="telegram-polling", daemon=True).start()
         try:
             scheduler.run_forever()
         except scheduler.SchedulerAlreadyRunning as exc:
@@ -1054,6 +1159,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         cmd_studio(args.port)
     elif args.command == "telegram-id":
         cmd_telegram_detect()
+    elif args.command == "pause":
+        return cmd_pause(args.reason)
+    elif args.command == "resume":
+        return cmd_resume()
+    elif args.command == "digest":
+        return cmd_digest(args.include_simulated, args.notify)
+    elif args.command == "brand-kit":
+        return cmd_brand_kit()
+    elif args.command == "dryrun":
+        return cmd_dryrun(args.format, args.url)
+    elif args.command == "telegram-setup":
+        return cmd_telegram_setup(delete_webhook=args.delete_webhook, whoami=args.whoami)
     else:
         cmd_status()
         print("Tip: Run 'python manage.py watch' to monitor live broadcasts, or 'python manage.py --help'.")

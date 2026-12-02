@@ -413,7 +413,7 @@ CTA_VARIANTS: Dict[str, str] = {
     "send": "Send this to a dev who needs it",
     "save": "Save this for later",
 }
-BRAND_HANDLE = "@Eraof_Ai"
+BRAND_HANDLE = (os.getenv("BRAND_HANDLE", "@Eraof_Ai").strip() or "@Eraof_Ai")
 
 
 def carousel_size() -> Tuple[int, int]:

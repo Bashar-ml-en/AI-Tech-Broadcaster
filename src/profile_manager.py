@@ -25,43 +25,22 @@ META_PAGE_ACCESS_TOKEN = os.getenv("META_PAGE_ACCESS_TOKEN", "").strip()
 META_PAGE_ID = os.getenv("META_PAGE_ID", "").strip()
 META_GRAPH_VERSION = os.getenv("META_GRAPH_VERSION", "v20.0").strip()
 
-DEFAULT_PROFILES = {
-    "telegram": {
-        "title": "Era of AI // Deep Tech Intelligence",
-        "description": "⚡ Frontier AI Research & Autonomous Systems\n🔬 Daily 7-slide architecture deep dives, 9:16 reels, & paper breakdowns\n🌐 Models: Gemini • DeepSeek • Claude • OpenAI\n💬 Community & verified evals @Eraof_Ai",
-        "pinned_message": "🚀 **Welcome to Era of AI**\n\nWe provide verified, no-hype technical briefings on frontier AI architectures, open-weights releases, and systems engineering.\n\n📌 **What we broadcast daily:**\n• 7-Page Architecture Carousel Decks\n• 30-Second SOTA Benchmark Reels\n• 24H Flash Signal Stories & Polls\n\n🔗 Follow us across Threads, Instagram, & Facebook @Eraof_Ai."
-    },
-    "instagram": {
-        "name_field": "Era of AI | Models & Architecture",
-        "bio": "⚡ Frontier AI Architecture & Systems\n🔬 SWE-bench • Open Weights • Hardware\n📊 7-Slide Deep Dives & 30s Reels\n👇 Daily Paper Intel & Telegram Deck",
-        "link_text": "t.me/Eraof_Ai",
-        "category": "Science & Technology"
-    },
-    "threads": {
-        "bio": "Senior ML architecture & systems engineering breakdowns. Covering frontier models, MoE routing, KV-cache efficiency, and real SOTA benchmarks. Built for engineers.",
-        "link": "t.me/Eraof_Ai"
-    },
-    "facebook": {
-        "page_name": "Era of AI",
-        "about": "The executive broadcast network for AI architecture, frontier foundation models, and autonomous software engineering. Verified benchmarks and technical breakdowns daily.",
-        "category": "Artificial Intelligence Laboratory"
-    },
-    "tiktok": {
-        "bio": "⚡ Frontier AI in 30s. Systems • Code • Models. Zero hype, pure engineering. 🔗",
-        "category": "Tech & Education"
-    }
-}
+from src.brand_kit import profiles as _brand_profiles
+
+# The new brand's bios (single source of truth: src/brand_kit.py).
+DEFAULT_PROFILES = _brand_profiles()
 
 
 def generate_optimized_profiles(
     brand_name: str = "Era of AI",
-    niche: str = "Frontier AI Architecture, Foundation Models, & Systems Engineering"
+    niche: str = "Frontier AI Architecture, Foundation Models, & Systems Engineering",
+    use_llm: bool = False,
 ) -> Dict[str, Any]:
     """
     Generate authoritative, high-conversion profiles and bios for all platforms.
     Uses Gemini 3.8 Flash High if GEMINI_API_KEY is configured, otherwise returns optimized defaults.
     """
-    if GEMINI_API_KEY and "YOUR_" not in GEMINI_API_KEY:
+    if use_llm and GEMINI_API_KEY and "YOUR_" not in GEMINI_API_KEY:
         try:
             from google import genai
             from google.genai import types
@@ -118,7 +97,7 @@ Respond strictly in JSON matching this exact structure:
         except Exception as e:
             logger.warning("[Profile Optimizer] LLM generation failed, using defaults: %s", e)
 
-    return DEFAULT_PROFILES
+    return _brand_profiles()
 
 
 def apply_profile_updates(

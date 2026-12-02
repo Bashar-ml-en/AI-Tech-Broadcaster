@@ -8,8 +8,8 @@
     <key>ProgramArguments</key>
     <array>
         <string>/Users/bashar/Projects/AI-Tech-Broadcaster/.venv/bin/python</string>
-        <string>/Users/bashar/Projects/AI-Tech-Broadcaster/src/pipeline.py</string>
-        <string>--sidecar</string>
+        <string>/Users/bashar/Projects/AI-Tech-Broadcaster/manage.py</string>
+        <string>run</string>
     </array>
 
     <key>WorkingDirectory</key>

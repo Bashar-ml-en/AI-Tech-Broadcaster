@@ -27,6 +27,13 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 LIVE_STATUSES = ("published", "partial")  # drafts are not public yet
 
 
+def _live_statuses() -> tuple:
+    # Dry runs have no live posts; they may brief simulated ones (never set in production).
+    if os.getenv("STORY_BRIEF_INCLUDE_SIMULATED", "").strip().lower() in ("1", "true", "yes"):
+        return LIVE_STATUSES + ("simulated",)
+    return LIVE_STATUSES
+
+
 def _db() -> str:
     return os.getenv("DATABASE_PATH", str(ROOT_DIR / "storage" / "published_history.db"))
 
@@ -55,7 +62,7 @@ def todays_items(now: Optional[float] = None, limit: int = 4) -> List[Dict[str, 
         return []
     items = []
     for r in rows:
-        if (r["publish_status"] or "") not in LIVE_STATUSES:
+        if (r["publish_status"] or "") not in _live_statuses():
             continue
         try:
             payload = json.loads(r["post_payload"] or "{}")

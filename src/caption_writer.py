@@ -14,6 +14,7 @@ that platform instead.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -185,6 +186,14 @@ Respond with JSON mapping each platform name to its caption text: {{"instagram":
     return {p: str(data[p]) for p in platforms if isinstance(data.get(p), str) and data[p].strip()}
 
 
+def _newsletter_line() -> str:
+    """Optional newsletter CTA appended to link-in-comment posts (only when a newsletter exists)."""
+    if not os.getenv("NEWSLETTER_URL", "").strip().startswith("https://"):
+        return ""
+    from src.brand_kit import links_url
+    return f"\nWeekly AI brief by email: {links_url()}"
+
+
 def write_captions(fields: Dict[str, str], *, url: str, lab: str, fmt: str,
                    platforms: Optional[List[str]] = None, source_text: str = "") -> Dict[str, str]:
     """
@@ -215,7 +224,7 @@ def write_captions(fields: Dict[str, str], *, url: str, lab: str, fmt: str,
     # Link-in-comment platforms get their source link as a separate first comment/reply.
     for p in platforms:
         if PLATFORM_RULES[p]["link"] == "comment" and url:
-            out[f"{p}_first_comment"] = f"Source: {url}"
+            out[f"{p}_first_comment"] = f"Source: {url}" + _newsletter_line()
     out["short_form"] = out.get("instagram") or next(iter(out.values()), "")
     out["microblog"] = out.get("threads") or out.get("x") or out["short_form"]
     return out

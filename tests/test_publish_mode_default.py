@@ -241,3 +241,24 @@ def test_profile_changes_and_ayrshare_are_simulated_unless_live(sent, monkeypatc
     monkeypatch.setattr(webhook_server, "AYRSHARE_API_KEY", "k" * 30)
     assert webhook_server.publish_to_ayrshare({"headline": "h"})["simulated"] is True
     assert sent == []
+
+
+@pytest.mark.parametrize("check", ["numeric_grounding", "reality_judge", "source_tier"])
+def test_fact_check_failures_block_even_in_auto_gate_mode(sent, media, tmp_path, monkeypatch, check):
+    """Found by the first real dry run: an ungrounded number was only a 'soft warning'."""
+    from src import pipeline
+    monkeypatch.setenv("QUALITY_GATE_MODE", "auto")
+    dispatched = []
+    monkeypatch.setattr(pipeline, "evaluate_quality_gate", lambda *a, **k: {
+        "decision": "block", "reason": f"{check} failed", "checks": [{"name": check, "passed": False}]})
+    monkeypatch.setattr(pipeline, "dispatch_autonomous_broadcast", lambda *a, **k: dispatched.append(1))
+    db = tmp_path / "x.db"
+    import sqlite3
+    with sqlite3.connect(db) as c:
+        c.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, publish_status TEXT, last_error TEXT)")
+        c.execute("INSERT INTO posts (id) VALUES (1)")
+    monkeypatch.setattr(pipeline, "DATABASE_PATH", str(db))
+    res = pipeline._evaluate_and_dispatch_asset(
+        post_id=1, source_url="https://openai.com/x", headline="h", format_type="reel", hook="h", body="b", cta="c",
+        captions={}, media_refs=[{"local_path": media}], source_text="s", target_chats=[])
+    assert res["overall"] == "blocked" and dispatched == []
