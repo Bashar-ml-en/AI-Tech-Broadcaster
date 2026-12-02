@@ -651,7 +651,7 @@ def cmd_tiktok_test(publish: bool = False):
                 print("  [DIRECT POST API]:   AVAILABLE (Ready for direct profile posting)")
             elif "unaudited_client_can_only_post_to_private_accounts" in dir_res.text:
                 if not diag.get("account_is_private"):
-                    print("  [DIRECT POST API]:   BLOCKED (Account @eraofai8 is PUBLIC; unaudited apps require a PRIVATE account)")
+                    print("  [DIRECT POST API]:   BLOCKED (account is PUBLIC; unaudited apps require a PRIVATE account)")
                 else:
                     print("  [DIRECT POST API]:   BLOCKED by unaudited client policy")
             else:

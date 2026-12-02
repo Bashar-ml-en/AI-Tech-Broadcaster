@@ -46,8 +46,13 @@ def _meta_graph_base() -> str:
 
 
 def _get_publish_mode(override: Optional[str] = None) -> str:
+    from src.publish_types import live_publishing_allowed
     raw = override if override is not None else os.getenv("PUBLISH_MODE", "simulate")
-    return (raw or "simulate").strip().lower()
+    mode = (raw or "simulate").strip().lower()
+    # PUBLISH_MODE is the master switch: a caller can ask for less (simulate), never more.
+    if mode in ("live", "auto") and not live_publishing_allowed():
+        return "simulate"
+    return mode
 
 
 def _get_meta_token() -> str:

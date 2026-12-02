@@ -208,7 +208,8 @@ def _dispatch(
     post_record: Dict[str, Any],
     media: Optional[List[MediaRef]] = None
 ) -> DispatchResult:
-    publish_mode = os.getenv("PUBLISH_MODE", "simulate").lower()
+    from src.publish_types import effective_publish_mode
+    publish_mode = effective_publish_mode()
     enabled_platforms = platform_registry.enabled_platforms()
 
     media_list = media or []

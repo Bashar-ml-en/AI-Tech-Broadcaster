@@ -14,6 +14,8 @@ from typing import Dict, Any, List, Optional
 import httpx
 from dotenv import load_dotenv
 
+from src.publish_types import live_publishing_allowed
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / "config" / ".env")
 
@@ -31,6 +33,10 @@ def send_telegram_media_group(
     bot_token: Optional[str] = None
 ) -> Dict[str, Any]:
     """Upload multiple photos as a single media group album to Telegram."""
+    if not live_publishing_allowed():
+        logger.info("[Telegram] PUBLISH_MODE is not live/auto: nothing sent.")
+        return {"status": "simulated", "reason": "publish_mode_not_live"}
+
     token = bot_token or TELEGRAM_BOT_TOKEN or os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     target = chat_id or TELEGRAM_CHANNEL_ID or os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
     if not token or not target:
@@ -103,6 +109,10 @@ def send_telegram_reel(
     bot_token: Optional[str] = None
 ) -> Dict[str, Any]:
     """Upload 9:16 playable MP4 video to Telegram."""
+    if not live_publishing_allowed():
+        logger.info("[Telegram] PUBLISH_MODE is not live/auto: nothing sent.")
+        return {"status": "simulated", "reason": "publish_mode_not_live"}
+
     token = bot_token or TELEGRAM_BOT_TOKEN or os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     target = chat_id or TELEGRAM_CHANNEL_ID or os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
     if not token or not target:

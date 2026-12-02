@@ -538,7 +538,7 @@ def _notify_telegram_inbox_caption(
     chat_id = private_admin_chat_id()  # never the public channel
     if not bot_token or not chat_id or not title:
         return
-    handle = (creator_username or "eraofai8").lstrip("@")
+    handle = (creator_username or "your-account").lstrip("@")
     msg = (
         f"📲 <b>TikTok Full HD (1080x1920) Ready in Inbox (@{handle})</b>\n\n"
         f"1️⃣ Open the <b>TikTok App</b> on your phone (@{handle}) → tap <b>Inbox (System Notifications)</b> → <i>'Your video is ready to post'</i>.\n"
@@ -727,8 +727,8 @@ def diagnose_tiktok_connection(
 
     if creator_res.get("success"):
         cdata = creator_res.get("data", {})
-        username = cdata.get("creator_username") or tok_data.get("creator_username") or "eraofai8"
-        nickname = cdata.get("creator_nickname") or tok_data.get("creator_nickname") or "Ai_updats"
+        username = cdata.get("creator_username") or tok_data.get("creator_username") or ""
+        nickname = cdata.get("creator_nickname") or tok_data.get("creator_nickname") or ""
         privacy_opts = cdata.get("privacy_level_options", [])
         max_dur = cdata.get("max_video_post_duration_sec", 3600)
         account_is_private = "PUBLIC_TO_EVERYONE" not in privacy_opts
@@ -854,7 +854,8 @@ def _publish_to_tiktok_impl(
     - Simulates flow when unconfigured or in simulate mode.
     """
     format_type = post_record.get("format_type", "post")
-    publish_mode = os.getenv("PUBLISH_MODE", "simulate").lower()
+    from src.publish_types import effective_publish_mode
+    publish_mode = effective_publish_mode()
 
     # Rule 1: Only 'reel' format supported by TikTok unless converted by PublishingSubagent
     if format_type != "reel" and not allow_format_conversion:
@@ -1113,7 +1114,7 @@ def _publish_to_tiktok_impl(
         if init_resp.status_code != 200 and "unaudited_client_can_only_post_to_private_accounts" in init_resp.text:
             logger.info(
                 "[TikTok] Target account @%s is PUBLIC and app is unaudited; routing to Creator Inbox (/v2/post/publish/inbox/video/init/) for public FYP reach...",
-                creator_username or "eraofai8"
+                creator_username or "unknown"
             )
             inbox_res = upload_video_to_tiktok_inbox(c, local_file, token, title=title, creator_username=creator_username)
             if inbox_res.get("success"):
@@ -1187,7 +1188,7 @@ def _publish_to_tiktok_impl(
                 if "unaudited_client_can_only_post_to_private_accounts" in init_resp.text:
                     logger.info(
                         "[TikTok] Unaudited app on public account @%s: delivering draft to Creator Inbox (/v2/post/publish/inbox/video/init/)...",
-                        creator_username or "eraofai8"
+                        creator_username or "unknown"
                     )
                     inbox_res = upload_video_to_tiktok_inbox(c, local_file, token, title=title, creator_username=creator_username)
                     if inbox_res.get("success"):

@@ -155,6 +155,7 @@ def _isolate_dispatch(monkeypatch, prior=None):
 def test_dispatch_results_carry_caller_run_id(monkeypatch, caplog):
     _isolate_dispatch(monkeypatch, prior={"threads": {"platform": "threads", "status": "published", "mode": "live"}})
     monkeypatch.setenv("ENABLED_PLATFORMS", "x,threads")
+    monkeypatch.setenv("PUBLISH_MODE", "auto")  # x is faked and the network is blocked
     seen_in_worker = []
 
     def fake_x(rec, media_refs=None):

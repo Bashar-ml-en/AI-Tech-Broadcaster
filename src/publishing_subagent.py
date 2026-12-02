@@ -1,7 +1,7 @@
 """
 Autonomous Publishing & Reach-Recovery Subagent Engine (SA-06)
 Monitors, diagnoses, repairs, and dispatches omnichannel broadcasts across:
-- Telegram (@eraof_ai20 / Bot & Channel API)
+- Telegram (Bot & Channel API)
 - TikTok (Content Posting API v2 Chunked Upload + Slide-to-Video Compiler)
 - Facebook Page (Graph API v20.0 Video Reels & Direct Binary Photo Upload)
 - Instagram Professional (Graph API v20.0 Reels, Carousels & Single Photos)
@@ -33,7 +33,7 @@ if str(ROOT_DIR) not in sys.path:
 ENV_PATH = ROOT_DIR / "config" / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
-from src.publish_types import PlatformResult, MediaRef, is_draft_result
+from src.publish_types import PlatformResult, MediaRef, is_draft_result, live_publishing_allowed
 from src.r2_storage import stage_media_asset, is_r2_configured
 from src.telegram_broadcaster import (
     send_telegram_post_carousel,
@@ -77,7 +77,7 @@ PLATFORM_SUBAGENT_SPECS: Dict[str, Dict[str, Any]] = {
         "subagent_id": "SA-06-TG",
         "name": "Telegram Channel Subagent",
         "role": "Primary MTProto / Bot API v7.x Broadcaster",
-        "account": "@eraof_ai20",
+        "account": "Telegram channel (TELEGRAM_CHANNEL_ID)",
         "protocol": "Telegram Bot API HTTPS Multipart",
         "icon": "send",
         "capabilities": [
@@ -119,7 +119,7 @@ PLATFORM_SUBAGENT_SPECS: Dict[str, Dict[str, Any]] = {
         "subagent_id": "SA-06-IG",
         "name": "Instagram Creator Subagent",
         "role": "Instagram Graph v20.0 Reels, Carousel & Story Engine",
-        "account": "@eraof_ai20 (IG Business)",
+        "account": "Instagram (new brand account)",
         "protocol": "Instagram Graph API v20.0 Container Pipeline",
         "icon": "photo_camera",
         "capabilities": [
@@ -133,7 +133,7 @@ PLATFORM_SUBAGENT_SPECS: Dict[str, Dict[str, Any]] = {
         "subagent_id": "SA-06-TH",
         "name": "Meta Threads Subagent",
         "role": "Threads Graph v1.0 Microblog & Media Publisher",
-        "account": "@eraof_ai20 (Threads)",
+        "account": "Threads (new brand account)",
         "protocol": "Threads Graph API v1.0 (graph.threads.net)",
         "icon": "alternate_email",
         "capabilities": [
@@ -211,10 +211,9 @@ def publish_to_telegram_channel(
     """Publish a post, story, or reel directly to the configured Telegram channel."""
     start_t = time.time()
     tok = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chan = os.getenv("TELEGRAM_CHANNEL_ID", "").strip() or TELEGRAM_CHANNEL_ID or "@eraof_ai20"
-    publish_mode = os.getenv("PUBLISH_MODE", "live").lower()
+    chan = os.getenv("TELEGRAM_CHANNEL_ID", "").strip() or TELEGRAM_CHANNEL_ID or ""
 
-    if not is_telegram_configured() or publish_mode == "simulate":
+    if not is_telegram_configured() or not live_publishing_allowed():
         sim_id = f"tg_sim_{int(time.time())}"
         return PlatformResult(
             platform="telegram",
@@ -296,8 +295,7 @@ def publish_to_telegram_channel(
 def get_platform_connection_state(platform: str) -> Dict[str, Any]:
     """Return live configuration and token readiness for a specific platform."""
     p = platform.lower()
-    publish_mode = os.getenv("PUBLISH_MODE", "live").lower()
-    is_live_eligible = publish_mode in ("live", "auto")
+    is_live_eligible = live_publishing_allowed()
     snap = _load_platform_snapshot(p)
 
     if p == "telegram":
@@ -306,9 +304,9 @@ def get_platform_connection_state(platform: str) -> Dict[str, Any]:
             "configured": configured,
             "mode": "live" if configured and is_live_eligible else "simulated",
             "status_badge": "LIVE CONNECTED" if configured else "TOKEN MISSING",
-            "account": os.getenv("TELEGRAM_CHANNEL_ID", "").strip() or (snap.get("account") if snap else None) or "@eraof_ai20",
+            "account": os.getenv("TELEGRAM_CHANNEL_ID", "").strip() or (snap.get("account") if snap else None) or "not linked",
             "env_keys": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHANNEL_ID", "TELEGRAM_CHAT_ID"],
-            "diagnostic": "Bot API active and verified on @eraof_ai20." if configured else "Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID.",
+            "diagnostic": "Bot API token set for the configured channel." if configured else "Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID.",
         }
     elif p == "tiktok":
         configured = is_tiktok_configured()
@@ -316,15 +314,15 @@ def get_platform_connection_state(platform: str) -> Dict[str, Any]:
         if not configured and snap and snap.get("configured"):
             return {
                 "configured": True,
-                "mode": "live",
+                "mode": "live" if is_live_eligible else "simulated",
                 "status_badge": snap.get("status_badge", "LIVE CONNECTED"),
-                "account": snap.get("account", "@eraofai8 (Ai_updats)"),
+                "account": snap.get("account", "not linked"),
                 "publish_method": snap.get("publish_method", "auto"),
                 "token_ttl_hours": snap.get("token_ttl_hours", 24.0),
                 "env_keys": ["TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "TIKTOK_ACCESS_TOKEN", "TIKTOK_REFRESH_TOKEN", "TIKTOK_PUBLISH_METHOD"],
                 "diagnostic": snap.get(
                     "diagnostic",
-                    "Connected to @eraofai8 (Ai_updats) [Public Account / Creator Inbox Ready]. All formats auto-compile to 1080x1920 Full HD CEO Keynote MP4.",
+                    "Connected (from snapshot). All formats auto-compile to 1080x1920 Full HD CEO Keynote MP4.",
                 ),
             }
         expires_at = tok.get("expires_at", 0)
@@ -451,7 +449,7 @@ def classify_post_for_platform(row: Dict[str, Any], platform: str) -> Dict[str, 
     # Legacy Telegram message ID check for rows created before publish_results_json
     if p == "telegram" and not plat_entry and row.get("telegram_message_id"):
         msg_id = str(row["telegram_message_id"])
-        channel_handle = (os.getenv("TELEGRAM_CHANNEL_ID", "@eraof_ai20").strip() or "@eraof_ai20").lstrip("@")
+        channel_handle = os.getenv("TELEGRAM_CHANNEL_ID", "").strip().lstrip("@")
         return {
             "id": post_id,
             "headline": headline,
@@ -792,7 +790,7 @@ class PublishingSubagentOrchestrator:
         format_type = (row.get("format_type") or "post").lower()
         hook = row.get("hook_narration") or headline
         body_text = row.get("body_narration") or headline
-        cta = row.get("call_to_action") or "Follow @eraof_ai20 for daily AI intelligence."
+        cta = row.get("call_to_action") or "Follow for daily AI updates."
 
         # Extract any existing local paths from post_payload or media_url
         existing_paths: List[str] = []
@@ -875,11 +873,14 @@ class PublishingSubagentOrchestrator:
         self,
         post_id: int,
         platform: str,
-        force_live: bool = True
+        force_live: bool = False
     ) -> Dict[str, Any]:
         """
         Diagnose, auto-heal media/format/staging issues for `post_id`, dispatch to `platform`,
         and persist the updated `PlatformResult` back into `posts.publish_results_json`.
+
+        `force_live` upgrades PUBLISH_MODE=auto to live. It can never override simulate (or an
+        unset/unknown mode): then nothing is rendered, sent, or written to the post's record.
         """
         p = platform.lower()
         if p not in SUPPORTED_PLATFORMS:
@@ -891,6 +892,22 @@ class PublishingSubagentOrchestrator:
             if not row_obj:
                 return {"status": "error", "message": f"Post #{post_id} not found in database."}
             row = dict(row_obj)
+
+        if not live_publishing_allowed():
+            return {
+                "status": "ok",
+                "post_id": post_id,
+                "platform": p,
+                "result": dict(PlatformResult(
+                    platform=p,
+                    status="simulated",
+                    mode="simulated",
+                    error_message="Nothing was sent: PUBLISH_MODE is not live or auto.",
+                    attempts=0,
+                    latency_ms=0,
+                )),
+                "ledger_entry": classify_post_for_platform(row, p),
+            }
 
         # Ensure media assets exist (and compile 9:16 MP4 if target is TikTok)
         local_paths, video_path, effective_format = self._ensure_post_media_assets(row, p)
@@ -909,7 +926,7 @@ class PublishingSubagentOrchestrator:
             "media_path": local_paths[0] if local_paths else None,
         }
 
-        prev_mode = os.getenv("PUBLISH_MODE", "live")
+        prev_mode = os.environ["PUBLISH_MODE"]  # set: live_publishing_allowed() checked above
         if force_live:
             os.environ["PUBLISH_MODE"] = "live"
 
@@ -1013,7 +1030,7 @@ class PublishingSubagentOrchestrator:
         for item in unreached:
             res = self.heal_and_publish_post(item["id"], platform, force_live=True)
             processed.append(res)
-            if res.get("ledger_entry", {}).get("reached"):
+            if res.get("result", {}).get("mode") == "live" and res.get("ledger_entry", {}).get("reached"):
                 reached_now += 1
 
         updated_ledger = self.get_platform_reach_ledger(platform)

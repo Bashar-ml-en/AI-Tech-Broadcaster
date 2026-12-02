@@ -338,7 +338,8 @@ def publish_to_x(
     """
     start_t = time.time()
     reload_x_credentials()
-    publish_mode = os.getenv("PUBLISH_MODE", "simulate").lower()
+    from src.publish_types import effective_publish_mode
+    publish_mode = effective_publish_mode()
     post_id = post_record.get("id", int(time.time()))
     headline = post_record.get("headline") or "Frontier AI Intelligence Briefing"
     source_url = post_record.get("source_url") or "https://x.com/Eraof_Ai"
