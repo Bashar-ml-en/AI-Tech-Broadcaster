@@ -105,10 +105,11 @@ def test_r2_probe_refuses_website_url(monkeypatch):
     assert "website" in r2.probe_r2(client=object())["error"]
 
 
-def test_gate_blocks_on_retired_channel_and_missing_dry_runs(tmp_path):
-    checks = vr.prep_checks({"TELEGRAM_CHANNEL_ID": "@Eraof_Ai"}, False, tmp_path)
-    names = {c.name for c in vr.gate(checks)}
-    assert "New Telegram channel" in names and "Dry run: reel" in names and "Brand kit" in names
+def test_gate_blocks_on_missing_channel_and_dry_runs(tmp_path):
+    names = {c.name for c in vr.gate(vr.prep_checks({}, False, tmp_path))}
+    assert "Telegram channel" in names and "Dry run: reel" in names and "Brand kit" in names
+    kept = {c.name: c for c in vr.prep_checks({"TELEGRAM_CHANNEL_ID": "@Eraof_Ai"}, False, tmp_path)}
+    assert kept["Telegram channel"].status == "INFO"  # the existing channel is the brand channel
 
 
 def test_live_pages_checked_with_get_only():

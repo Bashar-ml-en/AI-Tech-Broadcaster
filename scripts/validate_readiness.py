@@ -275,14 +275,14 @@ def prep_checks(env: Dict[str, str], online: bool, root: Path, r2_probe: bool = 
     """Everything that must exist before the first new account is connected."""
     out: List[Check] = []
     chan = env.get("TELEGRAM_CHANNEL_ID", "").strip()
-    if chan.lower() in ("@eraof_ai", "@eraof_ai20") or not chan:
-        out.append(Check("prep", "New Telegram channel", FAIL, f"TELEGRAM_CHANNEL_ID is {chan or 'unset'} (the retired channel)",
-                         "Create the new channel, add the bot as admin, set TELEGRAM_CHANNEL_ID"))
+    if not chan:
+        out.append(Check("prep", "Telegram channel", FAIL, "TELEGRAM_CHANNEL_ID is not set",
+                         "Set it to the brand channel (@Eraof_Ai)"))
     elif online:
         from src import telegram_setup as ts
         st = ts.channel_status(chan, env.get("TELEGRAM_BOT_TOKEN"))
         ok = st.get("ok") and st.get("bot_can_post")
-        out.append(Check("prep", "New Telegram channel", PASS if ok else FAIL,
+        out.append(Check("prep", "Telegram channel", PASS if ok else FAIL,
                          f"{st.get('channel_title') or chan}: bot can post" if ok else str(st.get("error") or "bot is not an admin with posting rights"),
                          "" if ok else "Add the bot as channel admin with 'Post messages'"))
         wh = ts.webhook_info(env.get("TELEGRAM_BOT_TOKEN"))
@@ -291,7 +291,7 @@ def prep_checks(env: Dict[str, str], online: bool, root: Path, r2_probe: bool = 
                          else f"webhook still set ({wh.get('url_host') or wh.get('error')})",
                          "" if wh.get("ok") and not wh.get("webhook_set") else "manage.py telegram-setup --delete-webhook"))
     else:
-        out.append(Check("prep", "New Telegram channel", INFO, f"{chan} set; run --online to check the bot can post"))
+        out.append(Check("prep", "Telegram channel", INFO, f"{chan} set; run --online to check the bot can post"))
 
     try:
         from src import dryrun
