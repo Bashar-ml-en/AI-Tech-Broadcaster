@@ -9,6 +9,7 @@ Provides:
 
 import os
 import mimetypes
+import time
 import logging
 from pathlib import Path
 from typing import Optional, Dict, Any, List
@@ -263,6 +264,48 @@ def verify_public_url(url: Optional[str], timeout_sec: float = 10.0) -> bool:
     return False
 
 
+def probe_r2(client: Any = None, verify: Any = None) -> Dict[str, Any]:
+    """
+    End-to-end media hosting check: upload a tiny JPEG, confirm the public URL serves it
+    as an image, then delete it. Returns which stage failed; never returns secrets.
+    """
+    out: Dict[str, Any] = {"configured": is_r2_configured(), "uploaded": False, "public_ok": False, "cleaned_up": False}
+    if not out["configured"]:
+        out["error"] = "R2 keys or CLOUDFLARE_R2_PUBLIC_URL missing"
+        return out
+    if "vercel.app" in PUBLIC_URL:
+        out["error"] = "CLOUDFLARE_R2_PUBLIC_URL points to the website, not the bucket"
+        return out
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (20, 20, 20)).save(buf, "JPEG")
+    key = f"_probe/readiness-{int(time.time())}.jpg"
+    secrets = [s for s in (ACCOUNT_ID, ACCESS_KEY_ID, SECRET_ACCESS_KEY) if s]
+
+    def _clean(msg: str) -> str:
+        for sec in secrets:
+            msg = msg.replace(sec, "<redacted>")
+        return msg[:200]
+    try:
+        s3 = client or get_s3_client()
+        s3.put_object(Bucket=BUCKET_NAME, Key=key, Body=buf.getvalue(), ContentType="image/jpeg")
+        out["uploaded"] = True
+        out["public_ok"] = bool((verify or verify_public_url)(f"{PUBLIC_URL}/{key}"))
+        if not out["public_ok"]:
+            out["error"] = "uploaded, but the public URL does not serve it (enable the bucket's public access)"
+    except Exception as exc:  # noqa: BLE001 - report the stage, never crash the validator
+        out["error"] = _clean(f"{type(exc).__name__}: {exc}")
+    finally:
+        if out["uploaded"]:
+            try:
+                s3.delete_object(Bucket=BUCKET_NAME, Key=key)
+                out["cleaned_up"] = True
+            except Exception as exc:  # noqa: BLE001
+                out["error"] = out.get("error") or _clean(f"cleanup failed: {exc}")
+    return out
+
+
 def probe_media_metadata(file_path: str) -> tuple[Optional[float], Optional[int], Optional[int]]:
     """Probe duration and dimensions of video or image file."""
     path = Path(file_path)
@@ -385,6 +428,9 @@ def sync_state_to_cloud(db_path: Optional[Path] = None) -> Dict[str, Any]:
     snapshot_path = root_dir / "storage" / "platform_state_snapshot.json"
 
     result: Dict[str, Any] = {"seed_synced": False, "snapshot_written": False, "r2_synced": False}
+    if os.getenv("CLOUD_SYNC_DISABLED", "").strip().lower() in ("1", "true", "yes", "on"):
+        result["note"] = "cloud sync disabled (dry run)"
+        return result
 
     # 1. Cleanly backup published_history.db -> seed_history.db using SQLite backup API (handles WAL)
     if src_db.exists() and not os.getenv("VERCEL"):

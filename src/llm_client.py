@@ -14,6 +14,7 @@ import logging
 import os
 import random
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -68,6 +69,56 @@ def _record_daily_quota(res: httpx.Response, model: str) -> bool:
     except OSError as exc:
         logger.warning("[LLM] could not save quota state: %s", exc)
     return True
+
+
+_USAGE_LOCK = threading.Lock()
+
+
+def _usage_path() -> Path:
+    return Path(os.getenv("LLM_USAGE_PATH",
+                          str(Path(__file__).resolve().parent.parent / "storage" / "llm_usage.json")))
+
+
+def daily_call_limit() -> int:
+    """Hard cap on LLM HTTP calls per UTC day (protects the bill). 0 disables the cap."""
+    try:
+        return max(0, int(os.getenv("LLM_DAILY_CALL_LIMIT", "150")))
+    except ValueError:
+        return 150
+
+
+def calls_today(now: Optional[float] = None) -> int:
+    day = time.strftime("%Y-%m-%d", time.gmtime(now or time.time()))
+    try:
+        data = json.loads(_usage_path().read_text())
+        return int(data.get(day, 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
+def _take_budget(purpose: str) -> None:
+    """Count one call against today's budget, or raise when the budget is spent."""
+    limit = daily_call_limit()
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    with _USAGE_LOCK:
+        path = _usage_path()
+        try:
+            data = json.loads(path.read_text())
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        used = int(data.get(day, 0))
+        if limit and used >= limit:
+            raise LLMQuotaExhausted(f"daily LLM budget of {limit} calls is used up ({purpose}); "
+                                    "raise LLM_DAILY_CALL_LIMIT to allow more")
+        data = {k: v for k, v in data.items() if k >= time.strftime("%Y-%m-%d", time.gmtime(time.time() - 7 * 86400))}
+        data[day] = used + 1
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data))
+        except OSError as exc:
+            logger.warning("[LLM] could not save usage: %s", exc)
 
 
 def _api_key() -> str:
@@ -144,6 +195,7 @@ def generate_json(
     last_err: Optional[str] = None
 
     for attempt in range(1, max_attempts + 1):
+        _take_budget(purpose)  # every HTTP attempt counts, retries included
         try:
             with make_client() as client:
                 # Key goes in a header, never in the URL (keeps it out of logs).

@@ -1365,6 +1365,8 @@ def update_publish_outcome(post_id: int, dispatch_result: Dict[str, Any]) -> Non
 # ---------------------------------------------------------------------------
 
 CYCLE_LOCK_PATH = root_dir / "storage" / ".cycle.lock"
+HARD_GATE_CHECKS = frozenset({"banned_content", "duplicate_guard", "media_validation",
+                              "numeric_grounding", "reality_judge", "source_tier"})
 
 
 def _evaluate_and_dispatch_asset(
@@ -1397,9 +1399,10 @@ def _evaluate_and_dispatch_asset(
     gate_res = evaluate_quality_gate(post_record, source_text=source_text, media=media_refs)
     if gate_res["decision"] == "block":
         reason = gate_res.get("reason") or "Quality gate check failed"
-        # Hard invariants: strictly block financial scams, duplicate posts, or missing media
+        # Hard invariants: never publish scams, duplicates, broken media, unofficial sources,
+        # numbers missing from the source, or anything the fact-check judge could not clear.
         is_hard_violation = any(
-            c.get("name") in ("banned_content", "duplicate_guard", "media_validation") and not c.get("passed")
+            c.get("name") in HARD_GATE_CHECKS and not c.get("passed")
             for c in gate_res.get("checks", [])
         )
         if gate_mode == "strict" or is_hard_violation:

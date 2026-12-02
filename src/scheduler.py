@@ -212,8 +212,18 @@ class Scheduler:
         res = res or {"status": "no_new_stories"}
         if res.get("post_id"):
             self.state.bump(fmt, now)
+        self._record(fmt, res)
+        res["_ops_recorded"] = True
         self.status["last_result"] = {"format": fmt, "status": res.get("status"), "post_id": res.get("post_id")}
         return res
+
+    @staticmethod
+    def _record(fmt: str, res: Dict[str, Any]) -> None:
+        try:
+            from src import ops
+            ops.record_cycle(fmt, res)
+        except Exception as exc:  # alerting must never break the scheduler
+            logger.warning("[Scheduler] ops record failed: %s", exc)
 
     # -- jobs --------------------------------------------------------------
     def run_radar(self, now: float) -> Dict[str, Any]:
@@ -339,22 +349,35 @@ class Scheduler:
             finally:
                 self.state.mark(job, now)
                 self.state.save()
+            res = outcome.get(job)
+            if job in FORMATS + ("radar",) and isinstance(res, dict) and not res.get("_ops_recorded"):
+                self._record(job, res)
 
-        # 0. Editor-in-chief plans the next hours before anything is published.
-        if due("plan"):
-            guarded("plan", lambda: self.run_plan(now))
+        try:
+            from src import ops
+            pause_info = ops.paused()
+        except Exception:  # noqa: BLE001 - a broken pause file must not stop data jobs
+            pause_info = None
 
-        # 1. Breaking-news fast lane first: speed matters most.
-        if due("radar"):
-            guarded("radar", lambda: self.run_radar(now))
+        if pause_info:
+            # Paused (manually or after repeated failures): no planning, rendering or publishing.
+            outcome["paused"] = {"status": "paused", "reason": pause_info.get("reason")}
+        else:
+            # 0. Editor-in-chief plans the next hours before anything is published.
+            if due("plan"):
+                guarded("plan", lambda: self.run_plan(now))
 
-        # 2. Regular formats with chrono peak gating.
-        for fmt in FORMATS:
-            allowed, reason = chrono_gate_allows(fmt, now, self.state.last(fmt), iv[fmt] // 60)
-            if allowed:
-                guarded(fmt, lambda f=fmt: self.run_format(f, now))
-            elif reason.startswith("deferred_until_"):
-                outcome[fmt] = {"status": "deferred", "reason": reason}
+            # 1. Breaking-news fast lane first: speed matters most.
+            if due("radar"):
+                guarded("radar", lambda: self.run_radar(now))
+
+            # 2. Regular formats with chrono peak gating.
+            for fmt in FORMATS:
+                allowed, reason = chrono_gate_allows(fmt, now, self.state.last(fmt), iv[fmt] // 60)
+                if allowed:
+                    guarded(fmt, lambda f=fmt: self.run_format(f, now))
+                elif reason.startswith("deferred_until_"):
+                    outcome[fmt] = {"status": "deferred", "reason": reason}
 
         # 3. Community + insights.
         if due("engage"):
@@ -363,6 +386,13 @@ class Scheduler:
             guarded("insights", self.run_insights)
         if due("review"):
             guarded("review", self.run_review)
+
+        try:
+            from src import ops
+            if ops.heartbeat_due(now):
+                outcome["heartbeat"] = ops.heartbeat(self.state.data["daily"].get(SchedulerState._day(now), {}), now)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Scheduler] heartbeat failed: %s", exc)
 
         self.status["last_tick"] = now
         return outcome
