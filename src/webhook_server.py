@@ -485,16 +485,14 @@ def verify_hmac_token(source_url: str, post_id: int, provided_token: str) -> boo
 
 
 def publish_to_ayrshare(post_record: Dict[str, Any]) -> Dict[str, Any]:
-    if not AYRSHARE_API_KEY or "AYRSHARE" in AYRSHARE_API_KEY:
+    from src.publish_types import live_publishing_allowed
+    if not AYRSHARE_API_KEY or "AYRSHARE" in AYRSHARE_API_KEY or not live_publishing_allowed():
         logger.warning("Ayrshare API key not set or placeholder. Simulating successful broadcast.")
         return {
             "status": "success",
             "simulated": True,
             "id": f"ayr_sim_{int(time.time())}",
-            "postIds": [
-                {"platform": "facebook", "status": "success", "postUrl": "https://www.facebook.com/1399811016543093"},
-                {"platform": "instagram", "status": "success", "postUrl": "https://www.instagram.com/eraof_ai20"}
-            ]
+            "postIds": []
         }
 
     captions = {}
@@ -575,6 +573,11 @@ def publish_to_telegram_channel(post_record: Dict[str, Any]) -> Dict[str, Any]:
     Publish approved content directly to a public Telegram Channel or Community.
     100% Free, supports full 9:16 MP4 videos, 4-slide carousels, and rich captions.
     """
+    from src.publish_types import live_publishing_allowed
+    if not live_publishing_allowed():
+        logger.info("[Telegram] PUBLISH_MODE is not live/auto: nothing sent.")
+        return {"status": "simulated", "provider": "telegram", "reason": "publish_mode_not_live"}
+
     target_chat = TELEGRAM_CHANNEL_ID or TELEGRAM_CHAT_ID
     if not TELEGRAM_BOT_TOKEN or not target_chat:
         return {"status": "success", "provider": "telegram", "id": f"tg_local_{int(time.time())}", "target": "local"}
@@ -966,6 +969,10 @@ def process_telegram_message(msg: Dict[str, Any]):
                 except Exception as ve:
                     logger.warning("Reel error on URL broadcast: %s", ve)
 
+                from src.publish_types import live_publishing_allowed
+                if not live_publishing_allowed():
+                    reply("🧪 Simulate mode: the URL was rendered but nothing was posted.")
+                    return
                 reply(f"✅ Published URL broadcast to {TELEGRAM_CHANNEL_ID}:\n\n📰 Post: {post_script['title']}\n🎬 Reel: {reel_script['title']}")
             except Exception as e:
                 logger.exception("Error broadcasting URL: %s", e)
@@ -1798,7 +1805,7 @@ def api_heal_and_publish_post(
     """Auto-heal missing media/format/staging for a specific post and dispatch it to the target platform."""
     from src.publishing_subagent import PublishingSubagentOrchestrator
     orchestrator = PublishingSubagentOrchestrator(db_path=DATABASE_PATH)
-    force_live = bool(payload.get("force_live", True))
+    force_live = bool(payload.get("force_live", False))
     res = orchestrator.heal_and_publish_post(post_id=post_id, platform=platform, force_live=force_live)
     if res.get("status") == "error":
         raise HTTPException(status_code=400, detail=res.get("message", "Publish error"))

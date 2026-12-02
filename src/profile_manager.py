@@ -22,7 +22,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
 META_PAGE_ACCESS_TOKEN = os.getenv("META_PAGE_ACCESS_TOKEN", "").strip()
-META_PAGE_ID = os.getenv("META_PAGE_ID", "1399811016543093").strip()
+META_PAGE_ID = os.getenv("META_PAGE_ID", "").strip()
 META_GRAPH_VERSION = os.getenv("META_GRAPH_VERSION", "v20.0").strip()
 
 DEFAULT_PROFILES = {
@@ -132,6 +132,9 @@ def apply_profile_updates(
     """
     profiles = profiles_data or generate_optimized_profiles()
     results = {}
+    from src.publish_types import live_publishing_allowed
+    if not live_publishing_allowed():
+        dry_run = True  # PUBLISH_MODE is the master switch for every public change
 
     # 1. Telegram Channel
     if platform in ("all", "telegram"):

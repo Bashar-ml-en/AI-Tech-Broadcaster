@@ -459,6 +459,7 @@ def test_ingest_simulate_mode_respects_allow_simulated_flag(tmp_path, monkeypatc
 
 def test_post_reply_auto_and_live_unconfigured_handling(monkeypatch):
     monkeypatch.delenv("META_PAGE_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("PUBLISH_MODE", "live")  # unconfigured: nothing can be sent anyway
     auto_res = post_reply("instagram", "cmt_99", "Thanks!", publish_mode="auto")
     assert auto_res["ok"] is True
     assert auto_res["mode"] == "simulated"

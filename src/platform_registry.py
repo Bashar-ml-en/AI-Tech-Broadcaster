@@ -75,7 +75,19 @@ class PlatformAdapter:
         publish_mode: Optional[str] = None,
         **opts: Any,
     ) -> PlatformResult:
-        mode = (publish_mode or os.getenv("PUBLISH_MODE", "simulate")).lower()
+        from src.publish_types import live_publishing_allowed
+        if not live_publishing_allowed():
+            # Kill switch: PUBLISH_MODE is the master switch. A caller-supplied mode can
+            # never turn it on, and the real publisher is never called.
+            return PlatformResult(
+                platform=self.name,  # type: ignore[typeddict-item]
+                status="simulated",
+                mode="simulated",
+                attempts=0,
+                latency_ms=0,
+                note="publish_mode_not_live",
+            )
+        mode = (publish_mode or os.getenv("PUBLISH_MODE", "simulate")).strip().lower()
         result = self.invoke(self, post_record, list(media_refs or []), mode, opts)
         try:  # link-in-first-comment for platforms whose captions are link-free
             from src.first_comment import post_first_comment
@@ -188,7 +200,7 @@ def _invoke_tiktok(a: PlatformAdapter, rec: Dict[str, Any], media: List[MediaRef
                     "headline": headline,
                     "hook_narration": headline,
                     "body_narration": summary,
-                    "call_to_action": "Follow @eraofai8 for daily AI breakthroughs.",
+                    "call_to_action": "Follow for daily AI updates.",
                 }
                 mp4_path = synthesize_broadcast_video_sync(brief_data, f"auto_tt_reel_{pid}_{int(time.time())}")
                 if mp4_path and Path(mp4_path).exists():

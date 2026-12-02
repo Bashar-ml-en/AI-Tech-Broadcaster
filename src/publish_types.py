@@ -3,6 +3,7 @@ AI Tech Broadcaster - Unified Data Types and Platform Contracts
 Shared type definitions for autonomous publishing across Meta, Threads, TikTok, and media staging.
 """
 
+import os
 from typing import TypedDict, Literal, Optional, List, Dict, Any
 
 # Platform publishing status states.
@@ -21,6 +22,17 @@ STATUS_FAILED = "failed"
 # Legacy rows (before STATUS_DRAFT existed) recorded TikTok inbox drafts as
 # status="published" with one of these notes.
 _LEGACY_DRAFT_NOTE_PREFIXES = ("inbox_draft",)
+
+
+def effective_publish_mode() -> str:
+    """PUBLISH_MODE as live/auto when explicitly set so; anything else (unset, typo) is simulate."""
+    mode = os.getenv("PUBLISH_MODE", "simulate").strip().lower()
+    return mode if mode in ("live", "auto") else "simulate"
+
+
+def live_publishing_allowed() -> bool:
+    """True only when PUBLISH_MODE is explicitly live or auto; unset or unknown means simulate."""
+    return effective_publish_mode() != "simulate"
 
 
 def is_draft_result(entry: Optional[Dict[str, Any]]) -> bool:

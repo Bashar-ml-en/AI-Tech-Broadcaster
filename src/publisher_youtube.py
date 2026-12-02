@@ -232,7 +232,8 @@ def publish_to_youtube(
     client: Optional[httpx.Client] = None,
 ) -> PlatformResult:
     start = time.time()
-    publish_mode = os.getenv("PUBLISH_MODE", "simulate").lower()
+    from src.publish_types import effective_publish_mode
+    publish_mode = effective_publish_mode()
     fmt = str(post_record.get("format_type") or "post").lower()
 
     if fmt not in ("reel", "video"):

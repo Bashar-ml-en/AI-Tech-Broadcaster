@@ -27,6 +27,13 @@ CONFIG_FNS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _live_env(monkeypatch):
+    """Routing tests need publishers to be reached. Every publisher is faked and the
+    network is blocked by conftest, so PUBLISH_MODE=auto here cannot post anything."""
+    monkeypatch.setenv("PUBLISH_MODE", "auto")
+
+
 def _record(fmt="reel"):
     return {"id": 42, "headline": "Lab ships model", "format_type": fmt, "source_url": "https://example.com"}
 
@@ -104,13 +111,28 @@ def test_not_configured_in_live(monkeypatch, recorder, platform):
     assert platform not in recorder
 
 
-@pytest.mark.parametrize("mode", ["simulate", "auto"])
-def test_unconfigured_outside_live_still_calls_publisher(monkeypatch, recorder, mode):
+def test_unconfigured_in_auto_still_calls_publisher(monkeypatch, recorder):
     _set_configured(monkeypatch, False)
     for platform in PUBLISH_FNS:
-        res = pa._run_platform_worker(platform, _record("reel"), [], mode)
+        res = pa._run_platform_worker(platform, _record("reel"), [], "auto")
         assert res["status"] == "simulated", platform
     assert set(recorder) == set(PUBLISH_FNS)
+
+
+@pytest.mark.parametrize("env_mode", [None, "simulate", "simluate", ""])
+@pytest.mark.parametrize("caller_mode", ["simulate", "auto", "live"])
+def test_kill_switch_never_calls_any_publisher(monkeypatch, recorder, env_mode, caller_mode):
+    """PUBLISH_MODE is the master switch: even with tokens configured and a caller asking for
+    live, no publisher function runs unless the environment says live or auto."""
+    _set_configured(monkeypatch, True)
+    if env_mode is None:
+        monkeypatch.delenv("PUBLISH_MODE", raising=False)
+    else:
+        monkeypatch.setenv("PUBLISH_MODE", env_mode)
+    for platform in PUBLISH_FNS:
+        res = reg.get(platform).publish(_record("reel"), [{"local_path": "v.mp4"}], publish_mode=caller_mode)
+        assert res["status"] == "simulated" and res["mode"] == "simulated", platform
+    assert recorder == {}
 
 
 def test_worker_routing_matches_previous_call_shapes(monkeypatch, recorder, tmp_path):
@@ -170,8 +192,9 @@ def test_tiktok_simulate_mode_never_synthesizes(monkeypatch, recorder):
         raise AssertionError("must not synthesize in simulate mode")
     fake_vs.synthesize_broadcast_video_sync = boom
     monkeypatch.setitem(sys.modules, "src.video_synthesizer", fake_vs)
-    pa._run_platform_worker("tiktok", _record("post"), [], "simulate")
-    assert recorder["tiktok"]["kwargs"]["allow_format_conversion"] is False
+    monkeypatch.setenv("PUBLISH_MODE", "simulate")
+    res = pa._run_platform_worker("tiktok", _record("post"), [], "simulate")
+    assert res["status"] == "simulated" and "tiktok" not in recorder
 
 
 def test_unknown_platform_and_worker_exception(monkeypatch):
@@ -181,7 +204,7 @@ def test_unknown_platform_and_worker_exception(monkeypatch):
     def broken(*a, **k):
         raise RuntimeError("boom")
     monkeypatch.setattr(publisher_x, "publish_to_x", broken)
-    res = pa._run_platform_worker("x", _record(), [], "simulate")
+    res = pa._run_platform_worker("x", _record(), [], "auto")
     assert res["status"] == "failed" and res["error_code"] == "WORKER_EXCEPTION"
 
 

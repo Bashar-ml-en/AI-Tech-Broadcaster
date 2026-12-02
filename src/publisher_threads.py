@@ -361,7 +361,8 @@ def publish_to_threads(
     format_type = post_record.get("format_type", "post")
     headline = post_record.get("headline", "Tech Update")
     source_url = post_record.get("source_url")
-    publish_mode = os.getenv("PUBLISH_MODE", "simulate").lower()
+    from src.publish_types import effective_publish_mode
+    publish_mode = effective_publish_mode()
 
     text_content = build_threads_text(post_record, max_len=500)
 

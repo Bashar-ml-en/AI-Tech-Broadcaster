@@ -34,7 +34,7 @@ load_dotenv(dotenv_path=env_path)
 logger = logging.getLogger("publisher_meta")
 
 META_PAGE_ACCESS_TOKEN = os.getenv("META_PAGE_ACCESS_TOKEN", "").strip()
-META_PAGE_ID = os.getenv("META_PAGE_ID", "1399811016543093").strip()
+META_PAGE_ID = os.getenv("META_PAGE_ID", "").strip()
 META_INSTAGRAM_ACCOUNT_ID = os.getenv("META_INSTAGRAM_ACCOUNT_ID", "").strip()
 META_GRAPH_VERSION = os.getenv("META_GRAPH_VERSION", "v20.0").strip()
 
@@ -46,7 +46,7 @@ def reload_meta_credentials() -> Dict[str, Any]:
     global META_PAGE_ACCESS_TOKEN, META_PAGE_ID, META_INSTAGRAM_ACCOUNT_ID
     load_dotenv(dotenv_path=env_path, override=True)
     META_PAGE_ACCESS_TOKEN = os.getenv("META_PAGE_ACCESS_TOKEN", "").strip()
-    META_PAGE_ID = os.getenv("META_PAGE_ID", "1399811016543093").strip()
+    META_PAGE_ID = os.getenv("META_PAGE_ID", "").strip()
     META_INSTAGRAM_ACCOUNT_ID = os.getenv("META_INSTAGRAM_ACCOUNT_ID", "").strip()
     return {
         "configured": is_meta_configured(),
@@ -91,7 +91,7 @@ def exchange_user_token_for_page_token(
     if not clean_tok or len(clean_tok) < 15:
         return None
 
-    target_page_id = (page_id or META_PAGE_ID or os.getenv("META_PAGE_ID", "1399811016543093")).strip()
+    target_page_id = (page_id or META_PAGE_ID or os.getenv("META_PAGE_ID", "")).strip()
     c = client or httpx.Client(timeout=15.0)
 
     # 1. Direct page endpoint check
@@ -153,7 +153,7 @@ def diagnose_meta_connection(
     - Connected Instagram Professional Account ID & username
     """
     tok = (token or get_active_page_token()).strip()
-    pid = (page_id or META_PAGE_ID or os.getenv("META_PAGE_ID", "1399811016543093")).strip()
+    pid = (page_id or META_PAGE_ID or os.getenv("META_PAGE_ID", "")).strip()
 
     if not tok or "YOUR_" in tok or "META" in tok or len(tok) < 15:
         return {
@@ -1028,7 +1028,8 @@ def publish_to_instagram(
     media_list = media_refs or []
     primary_media = media_list[0] if media_list else None
 
-    mode = "live" if is_meta_configured() else "simulated"
+    from src.publish_types import live_publishing_allowed
+    mode = "live" if (is_meta_configured() and live_publishing_allowed()) else "simulated"
     if mode == "simulated":
         now_ts = int(time.time())
         return PlatformResult(
@@ -1036,7 +1037,7 @@ def publish_to_instagram(
             status="simulated",
             mode="simulated",
             remote_id=f"ig_sim_{now_ts}",
-            permalink=f"https://www.instagram.com/eraof_ai20/simulated/{now_ts}",
+            permalink=f"https://www.instagram.com/simulated/{now_ts}",
             attempts=1,
             latency_ms=25,
             request_preview={
@@ -1099,7 +1100,8 @@ def publish_to_facebook(
     media_list = media_refs or []
     primary_media = media_list[0] if media_list else None
 
-    mode = "live" if is_meta_configured() else "simulated"
+    from src.publish_types import live_publishing_allowed
+    mode = "live" if (is_meta_configured() and live_publishing_allowed()) else "simulated"
     if mode == "simulated":
         now_ts = int(time.time())
         return PlatformResult(

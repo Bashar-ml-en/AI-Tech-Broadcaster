@@ -413,14 +413,14 @@ def sync_state_to_cloud(db_path: Optional[Path] = None) -> Dict[str, Any]:
             tok = load_persisted_token()
             expires_at = tok.get("expires_at", 0)
             ttl_hours = max(0, round((expires_at - time.time()) / 3600, 1)) if expires_at else 24.0
-            tt_user = tok.get("creator_username") or "eraofai8"
-            tt_nick = tok.get("creator_nickname") or "Ai_updats"
+            tt_user = tok.get("creator_username") or ""
+            tt_nick = tok.get("creator_nickname") or ""
             priv_opts = tok.get("privacy_level_options") or ["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"]
             pub_method = os.getenv("TIKTOK_PUBLISH_METHOD", "auto").strip().lower()
             tt_conf = is_tiktok_configured() or bool(tok.get("access_token") or tok.get("refresh_token"))
 
             tg_tok = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-            tg_chan = os.getenv("TELEGRAM_CHANNEL_ID", "").strip() or "@eraof_ai20"
+            tg_chan = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
             tg_conf = bool(tg_tok and len(tg_tok) > 15)
 
             snapshot = {
