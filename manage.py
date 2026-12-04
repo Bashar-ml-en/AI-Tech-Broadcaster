@@ -633,6 +633,8 @@ def cmd_tiktok_auth(
         print("Follow the 3-step browser re-authorization below:\n")
 
     if code:
+        import urllib.parse
+        code = urllib.parse.unquote(code.strip())  # codes copied from the address bar may be URL-encoded
         print("🔄 Exchanging authorization code for access and refresh tokens...")
         res = exchange_tiktok_code(code, target_redirect)
         if res.get("status") == "success":
