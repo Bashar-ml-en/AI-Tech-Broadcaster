@@ -1,0 +1,144 @@
+{
+ "version": 1,
+ "fps": 30,
+ "width": 1080,
+ "height": 1920,
+ "durationInFrames": 601,
+ "title": "Example Lab ships Lumen: a smaller model that reads whole repos",
+ "hook": "Example Lab says its new Lumen model reads an entire codebase in one pass, with a 2 million token context window",
+ "points": [
+  "Sparse mixture of experts: only a fraction of the network runs per token",
+  "One prompt can hold the repo, the tests and the docs together"
+ ],
+ "stats": [
+  {
+   "value": "61.2%",
+   "label": "On the lab's own repo-level benchmark, Lumen scores 61.2% versus 48.5% for its previous model, at 3x lower cost per task"
+  },
+  {
+   "value": "48.5%",
+   "label": "On the lab's own repo-level benchmark, Lumen scores 61.2% versus 48.5% for its previous model, at 3x lower cost per task"
+  },
+  {
+   "value": "3x",
+   "label": "On the lab's own repo-level benchmark, Lumen scores 61.2% versus 48.5% for its previous model, at 3x lower cost per task"
+  }
+ ],
+ "proofText": "On the lab's own repo-level benchmark, Lumen scores 61.2% versus 48.5% for its previous model, at 3x lower cost per task.",
+ "question": "Would you hand a whole repo to one model?",
+ "sourceHost": "example.com",
+ "sourceImage": null,
+ "imageCredit": "",
+ "audio": null,
+ "captions": [
+  {
+   "text": "Example Lab says its",
+   "startMs": 120,
+   "endMs": 1114
+  },
+  {
+   "text": "new Lumen model reads",
+   "startMs": 1114,
+   "endMs": 2153
+  },
+  {
+   "text": "an entire codebase in",
+   "startMs": 2153,
+   "endMs": 3192
+  },
+  {
+   "text": "one pass,",
+   "startMs": 3192,
+   "endMs": 3869
+  },
+  {
+   "text": "with a 2 million",
+   "startMs": 3869,
+   "endMs": 4682
+  },
+  {
+   "text": "token context window",
+   "startMs": 4682,
+   "endMs": 5676
+  },
+  {
+   "text": "Lumen routes each",
+   "startMs": 5676,
+   "endMs": 6534
+  },
+  {
+   "text": "request through a sparse",
+   "startMs": 6534,
+   "endMs": 7709
+  },
+  {
+   "text": "mixture of experts,",
+   "startMs": 7709,
+   "endMs": 8838
+  },
+  {
+   "text": "so only a fraction",
+   "startMs": 8838,
+   "endMs": 9741
+  },
+  {
+   "text": "of the network runs",
+   "startMs": 9741,
+   "endMs": 10690
+  },
+  {
+   "text": "per token.",
+   "startMs": 10690,
+   "endMs": 11638
+  },
+  {
+   "text": "That matters for teams:",
+   "startMs": 11638,
+   "endMs": 12948
+  },
+  {
+   "text": "one prompt can now",
+   "startMs": 12948,
+   "endMs": 13852
+  },
+  {
+   "text": "hold the repo,",
+   "startMs": 13852,
+   "endMs": 14755
+  },
+  {
+   "text": "the tests and the",
+   "startMs": 14755,
+   "endMs": 15613
+  },
+  {
+   "text": "docs together",
+   "startMs": 15613,
+   "endMs": 16266
+  }
+ ],
+ "scenes": [
+  {
+   "kind": "hook",
+   "from": 0,
+   "duration": 45
+  },
+  {
+   "kind": "diagram",
+   "from": 45,
+   "duration": 295
+  },
+  {
+   "kind": "stat",
+   "from": 340,
+   "duration": 148
+  },
+  {
+   "kind": "cta",
+   "from": 488,
+   "duration": 113
+  }
+ ],
+ "handle": "@Eraof_Ai",
+ "aiLabel": "AI-generated video · facts from the official source"
+}

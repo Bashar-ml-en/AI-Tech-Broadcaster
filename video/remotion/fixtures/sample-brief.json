@@ -1,0 +1,16 @@
+{
+  "_note": "FIXTURE ONLY. A made-up announcement from a fictional lab, used to render the sample reel and in tests. Not real news; never publish.",
+  "format": "reel",
+  "title": "Example Lab ships Lumen: a smaller model that reads whole repos",
+  "source_url": "https://www.example.com/blog/lumen",
+  "hook_narration": "Example Lab says its new Lumen model reads an entire codebase in one pass, with a 2 million token context window.",
+  "body_narration": "Lumen routes each request through a sparse mixture of experts, so only a fraction of the network runs per token. That matters for teams: one prompt can now hold the repo, the tests and the docs together.",
+  "on_screen_points": [
+    "Sparse mixture of experts: only a fraction of the network runs per token",
+    "One prompt can hold the repo, the tests and the docs together"
+  ],
+  "proof_text": "On the lab's own repo-level benchmark, Lumen scores 61.2% versus 48.5% for its previous model, at 3x lower cost per task.",
+  "call_to_action": "Would you hand a whole repo to one model?",
+  "send_line": "",
+  "style": "neon"
+}

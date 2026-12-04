@@ -1664,10 +1664,24 @@ def execute_broadcast_cycle(
 
             logger.info("Synthesizing 9:16 Vertical Motion Video for **REELS** (Style Theme: %s)...", reel_style.upper())
             reel_video_path = ""
-            try:
-                reel_video_path = asyncio.run(synthesize_broadcast_video(reel_brief, f"reel_clip_{timestamp}"))
-            except Exception as vid_err:
-                logger.warning("Reel synthesis exception: %s", vid_err)
+            # VIDEO_ENGINE=v1 (default) | v2 (Remotion) | ab. v2 falls back to v1 on any failure;
+            # the engine actually used is recorded as experiment dimension `video_engine`.
+            from src.video_engine_v2 import choose_video_engine, synthesize_reel_v2
+            video_engine = choose_video_engine()
+            if video_engine == "v2":
+                try:
+                    reel_video_path = asyncio.run(synthesize_reel_v2(reel_brief, f"reel_clip_{timestamp}_v2")) or ""
+                except Exception as vid_err:
+                    logger.warning("Reel v2 synthesis exception: %s", vid_err)
+                if not reel_video_path:
+                    logger.warning("Reel v2 renderer unavailable or failed; falling back to v1.")
+                    video_engine = "v1"
+            if not reel_video_path:
+                try:
+                    reel_video_path = asyncio.run(synthesize_broadcast_video(reel_brief, f"reel_clip_{timestamp}"))
+                except Exception as vid_err:
+                    logger.warning("Reel synthesis exception: %s", vid_err)
+            reel_brief["video_engine"] = video_engine
 
             if not reel_video_path or not Path(reel_video_path).exists():
                 logger.warning("Reel synthesis produced no file. Recording failed render.")
