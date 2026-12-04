@@ -481,6 +481,27 @@ def cmd_repair():
         print(f"     ↳ {c_cyan}Rationale:{c_reset} {r.get('rationale')} (Confidence: {r.get('confidence')})\n")
 
 
+def cmd_evaluate(weekly: bool = False, notify: bool = False, apply: bool = False) -> int:
+    """Run the evaluator sub-agents now and print where the scorecard was saved."""
+    from src.evaluators import run_daily, run_weekly
+    card = run_weekly(notify=notify, apply=apply) if weekly else run_daily(notify=notify)
+    if card.get("error"):
+        print(f"Evaluation failed: {card['error']}")
+        return 1
+    print(Path(card["report"]).read_text())
+    print(f"Saved: {card['report']}")
+    return 0
+
+
+def cmd_growth(snapshot: bool = False) -> int:
+    """Show the 90-day plan: followers and 30-day views vs today's target per platform."""
+    from src import growth
+    if snapshot:
+        print(growth.snapshot_accounts())
+    print("\n".join(growth.summary_lines(growth.pace())))
+    return 0
+
+
 def cmd_pause(reason: str) -> int:
     from src import ops
     ops.pause(reason or "paused by hand", by="manual")
@@ -1053,6 +1074,12 @@ def build_parser() -> argparse.ArgumentParser:
     cont_parser = subparsers.add_parser("run-continuous", help="Run continuous autonomous background loop")
     cont_parser.add_argument("--interval", type=int, default=1, help="Interval in hours (default: 1)")
     subparsers.add_parser("telegram-id", help="Auto-detect Telegram Chat ID from incoming message")
+    ev_parser = subparsers.add_parser("evaluate", help="Run the evaluator sub-agents (daily scorecard or weekly strategy)")
+    ev_parser.add_argument("--weekly", action="store_true", help="Run the strategist instead of the daily scorecard")
+    ev_parser.add_argument("--notify", action="store_true", help="Send the summary to the admin's private Telegram chat")
+    ev_parser.add_argument("--apply", action="store_true", help="Let the strategist apply its bounded format-mix change")
+    gr_parser = subparsers.add_parser("growth", help="Followers and views vs the 90-day targets")
+    gr_parser.add_argument("--snapshot", action="store_true", help="Read today's follower counts first (read-only)")
     pause_parser = subparsers.add_parser("pause", help="Stop all planning and publishing (data jobs keep running)")
     pause_parser.add_argument("reason", nargs="?", default="")
     subparsers.add_parser("resume", help="Resume publishing after a pause")
@@ -1159,6 +1186,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         cmd_studio(args.port)
     elif args.command == "telegram-id":
         cmd_telegram_detect()
+    elif args.command == "evaluate":
+        return cmd_evaluate(args.weekly, args.notify, args.apply)
+    elif args.command == "growth":
+        return cmd_growth(args.snapshot)
     elif args.command == "pause":
         return cmd_pause(args.reason)
     elif args.command == "resume":

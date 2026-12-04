@@ -67,6 +67,8 @@ def intervals() -> Dict[str, int]:
         "insights": max(300, _env_int("SCHEDULE_INSIGHTS_HOURS", 6) * 3600),
         "plan": max(900, _env_int("BRAIN_PLAN_HOURS", 6) * 3600),
         "review": max(3600, _env_int("REVIEW_INTERVAL_DAYS", 7) * 86400),
+        "evaluate": max(3600, _env_int("EVALUATE_INTERVAL_HOURS", 24) * 3600),
+        "strategy": max(86400, _env_int("STRATEGY_INTERVAL_DAYS", 7) * 86400),
     }
 
 
@@ -171,6 +173,14 @@ class SchedulerState:
 # ---------------------------------------------------------------------------
 # Scheduler
 # ---------------------------------------------------------------------------
+
+def _snapshot_followers() -> Dict[str, Any]:
+    try:
+        from src import growth
+        return growth.snapshot_accounts()
+    except Exception as exc:  # noqa: BLE001 - growth tracking must never stop the insights job
+        return {"status": "error", "error": str(exc)[:200]}
+
 
 class Scheduler:
     def __init__(self, state: Optional[SchedulerState] = None):
@@ -313,6 +323,19 @@ class Scheduler:
         return kpi.weekly_review(send_telegram=_env_true("REVIEW_SEND_TELEGRAM"))
 
     @staticmethod
+    def run_evaluate() -> Dict[str, Any]:
+        from src.evaluators import run_daily
+        card = run_daily(notify=_env_true("EVALUATOR_SEND_TELEGRAM"))
+        return {"performance": (card.get("performance") or {}).get("grade"),
+                "health": (card.get("health") or {}).get("grade"), "report": card.get("report")}
+
+    @staticmethod
+    def run_strategy() -> Dict[str, Any]:
+        from src.evaluators import run_weekly
+        card = run_weekly(notify=_env_true("EVALUATOR_SEND_TELEGRAM"), apply=_env_true("STRATEGIST_APPLY"))
+        return {"decision": card.get("decision"), "report": card.get("report")}
+
+    @staticmethod
     def run_engage() -> Dict[str, Any]:
         from src import community_engine, telegram_reply_gate
 
@@ -326,6 +349,7 @@ class Scheduler:
 
         return {
             "insights": insights_collector.collect_recent_insights(),
+            "followers": _snapshot_followers(),
             "repair": repair_engine.run_repair_cycle(),
             "cloud_sync": r2_storage.sync_state_to_cloud(),
         }
@@ -386,6 +410,10 @@ class Scheduler:
             guarded("insights", self.run_insights)
         if due("review"):
             guarded("review", self.run_review)
+        if due("evaluate"):
+            guarded("evaluate", self.run_evaluate)
+        if due("strategy"):
+            guarded("strategy", self.run_strategy)
 
         try:
             from src import ops
@@ -402,7 +430,7 @@ class Scheduler:
         now = now if now is not None else time.time()
         iv = intervals()
         offsets = {"plan": 20, "radar": 30, "story": 60, "reel": 180, "post": 300, "engage": 120,
-                   "insights": 600, "review": 3600}
+                   "insights": 600, "review": 3600, "evaluate": 7200, "strategy": 86400}
         changed = False
         for job, off in offsets.items():
             if self.state.last(job) is None:

@@ -231,6 +231,32 @@ def generate_procedural_tech_broll(
         return False
 
 
+def get_broll_with_source(
+    theme: str,
+    keywords: List[str],
+    output_path: Path,
+    duration: float = 6.0,
+    ai_prompt: Optional[str] = None,
+):
+    """
+    Free b-roll in order of preference, returning (path, source):
+      1. "ai"         one short AI clip a day from a free Hugging Face Space (when quota allows),
+      2. "pexels"     real stock footage (free API key),
+      3. "procedural" generated tech motion canvas (always works).
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if ai_prompt:
+        try:
+            from src import open_video_models
+            if open_video_models.generate_ai_broll(ai_prompt, output_path):
+                logger.info("[StockVideo] AI b-roll from Hugging Face: %s", output_path.name)
+                return output_path, "ai"
+        except Exception as exc:  # noqa: BLE001 - AI b-roll is optional
+            logger.warning("[StockVideo] AI b-roll skipped: %s", exc)
+    path = get_or_create_broll_clip(theme, keywords, output_path, duration)
+    return path, getattr(get_or_create_broll_clip, "last_source", "procedural")
+
+
 def get_or_create_broll_clip(
     theme: str,
     keywords: List[str],
@@ -242,6 +268,7 @@ def get_or_create_broll_clip(
     and seamlessly falls back to procedural high-definition motion canvas.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    get_or_create_broll_clip.last_source = "procedural"
 
     # 1. Try Pexels if API key is present
     if PEXELS_API_KEY and keywords:
@@ -251,6 +278,7 @@ def get_or_create_broll_clip(
                 ok = download_and_format_broll(v["url"], output_path, target_duration=duration)
                 if ok:
                     logger.info("[StockVideo] Downloaded real B-roll from Pexels for '%s': %s", query, output_path.name)
+                    get_or_create_broll_clip.last_source = "pexels"
                     return output_path
 
     # 2. Procedural Fallback

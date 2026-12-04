@@ -17,7 +17,7 @@ from pathlib import Path
 _GUARD_DIR = Path(__file__).resolve().parent / "_netguard"
 _TMP = Path(tempfile.mkdtemp(prefix="era_tests_"))
 _SECRET = re.compile(r"(_KEY|_TOKEN|_SECRET|_PASSWORD|_OPEN_ID)$|^TELEGRAM_|^META_|^THREADS_|^TIKTOK_|^X_|^YOUTUBE_"
-                     r"|^CLOUDFLARE_|^R2_|^AYRSHARE_|^FREEVIDEO_|^GEMINI_API|^PEXELS|^PIXABAY|^ELEVENLABS|^POSTIZ")
+                     r"|^CLOUDFLARE_|^R2_|^AYRSHARE_|^COMPOSIO_|^FREEVIDEO_|^GEMINI_API|^PEXELS|^PIXABAY|^ELEVENLABS|^POSTIZ")
 for _name in [n for n in os.environ if _SECRET.search(n)]:
     del os.environ[_name]
 os.environ.update({
@@ -61,6 +61,9 @@ def _isolate_runtime_state(tmp_path, monkeypatch):
     monkeypatch.setenv("LLM_USAGE_PATH", str(tmp_path / "llm_usage.json"))
     monkeypatch.setenv("SCHEDULER_PAUSE_PATH", str(tmp_path / "scheduler_pause.json"))
     monkeypatch.setenv("OPS_STATE_PATH", str(tmp_path / "ops_state.json"))
+    monkeypatch.setenv("EVALUATOR_STATE_PATH", str(tmp_path / "evaluator_state.json"))
+    monkeypatch.setenv("HF_BROLL_USAGE_PATH", str(tmp_path / "hf_broll_usage.json"))
+    monkeypatch.setenv("EDITORIAL_OVERRIDES_PATH", str(tmp_path / "editorial_overrides.json"))
     monkeypatch.setenv("BRAIN_PLAN_PATH", str(tmp_path / "brain_plan.json"))
     monkeypatch.setenv("EDITORIAL_CONFIG_PATH", str(tmp_path / "editorial.json"))
     monkeypatch.setenv("YOUTUBE_COOLDOWN_PATH", str(tmp_path / "youtube_cooldown.json"))

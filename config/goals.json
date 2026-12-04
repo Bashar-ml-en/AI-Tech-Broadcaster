@@ -3,19 +3,58 @@
     "weekly_views_target": "Total views across all platforms (latest real post_metrics snapshot per post+platform) for posts published in the 7-day window.",
     "posts_per_week": "Target number of LIVE published posts per platform per week (drafts and simulations do not count). 'default' applies to platforms not listed.",
     "min_engagement_rate": "Minimum acceptable overall engagement rate = (likes + comments + shares + saves) / views for the week, as a fraction (0.03 = 3%).",
-    "max_failure_rate": "Maximum acceptable share of platform dispatches that failed in the week (failures / (live + drafts + failures))."
+    "max_failure_rate": "Maximum acceptable share of platform dispatches that failed in the week (failures / (live + drafts + failures)).",
+    "growth_plan": "90-day plan from start_date: milestones are day -> target, interpolated in straight lines from baseline. 'default' applies to TikTok/X/Threads once they go live. Followers come from account_metrics snapshots; monthly_views = last 30 days of real post_metrics."
   },
-  "weekly_views_target": 25000,
+  "weekly_views_target": 2500,
   "posts_per_week": {
     "default": 14,
-    "facebook": 14,
-    "instagram": 14,
-    "threads": 14,
-    "tiktok": 7,
+    "instagram": 21,
+    "tiktok": 10,
     "x": 14,
-    "youtube": 7,
-    "telegram": 14
+    "threads": 14,
+    "telegram": 21
   },
   "min_engagement_rate": 0.03,
-  "max_failure_rate": 0.1
+  "max_failure_rate": 0.1,
+  "growth_plan": {
+    "start_date": "2026-12-04",
+    "baseline": {
+      "instagram": {
+        "followers": 6,
+        "monthly_views": 0
+      }
+    },
+    "milestones": {
+      "instagram": {
+        "followers": {
+          "30": 150,
+          "60": 450,
+          "90": 1000
+        },
+        "monthly_views": {
+          "30": 10000,
+          "60": 25000,
+          "90": 50000
+        }
+      },
+      "default": {
+        "followers": {
+          "30": 100,
+          "60": 250,
+          "90": 500
+        },
+        "monthly_views": {
+          "30": 5000,
+          "60": 12000,
+          "90": 25000
+        }
+      }
+    },
+    "engagement_rate": {
+      "30": 0.03,
+      "60": 0.03,
+      "90": 0.04
+    }
+  }
 }

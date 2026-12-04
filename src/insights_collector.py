@@ -275,6 +275,30 @@ def _meta_graph_base(graph_version: Optional[str] = None) -> str:
     return f"https://graph.facebook.com/{version}"
 
 
+def _instagram_insights_via_composio(media_id: str) -> Optional[Dict[str, Any]]:
+    """Same record shape as the Graph path, read through the Composio Instagram connection."""
+    from src import publisher_composio
+    try:
+        m = publisher_composio.fetch_media_insights(media_id)
+    except Exception as exc:  # noqa: BLE001 - one failed post must not stop the collection run
+        logger.warning("[Insights][instagram] Composio read failed for %s: %s", media_id, exc)
+        return None
+    if not m:
+        return None
+    return {
+        "platform": "instagram",
+        "remote_id": str(media_id),
+        "views": _to_int(m.get("views")),
+        "likes": _to_int(m.get("likes")),
+        "comments": _to_int(m.get("comments")),
+        "shares": _to_int(m.get("shares")),
+        "saves": _to_int(m.get("saved")),
+        "reach": _to_int(m.get("reach")),
+        "avg_watch_sec": 0.0,
+        "data_source": "real",
+    }
+
+
 def fetch_instagram_insights(
     media_id: str,
     access_token: Optional[str] = None,
@@ -289,6 +313,10 @@ def fetch_instagram_insights(
         return None
     if _is_simulated_remote_id(media_id):
         return None
+
+    from src import publisher_composio
+    if access_token is None and publisher_composio.is_composio_instagram_configured():
+        return _instagram_insights_via_composio(media_id)
 
     token = (access_token if access_token is not None else os.getenv("META_PAGE_ACCESS_TOKEN", "")).strip()
     if not _is_valid_secret(token):

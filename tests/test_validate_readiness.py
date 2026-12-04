@@ -123,3 +123,16 @@ def test_live_pages_checked_with_get_only():
 
 def test_kill_switch_check_passes_on_this_code():
     assert {c.name: c for c in vr.safety_checks({}, ROOT)}["Kill switch"].status == "PASS"
+
+
+def test_instagram_counts_as_connected_through_composio(monkeypatch):
+    env = {"COMPOSIO_API_KEY": "k", "COMPOSIO_USER_ID": "u", "ENABLED_PLATFORMS": "instagram"}
+    checks = {c.name: c for c in vr.account_checks(env, False, ROOT)}
+    assert checks["Instagram"].status == "INFO" and "Composio" in checks["Instagram"].detail
+    from src import publisher_composio
+    monkeypatch.setattr(publisher_composio, "fetch_account_snapshot", lambda: {"username": "eraof_ai20", "followers": 6})
+    monkeypatch.setattr(vr, "KNOWN_PLATFORMS", {"instagram"})
+    from src import platform_connect
+    monkeypatch.setattr(platform_connect, "check_all", lambda **kw: {})
+    online = {c.name: c for c in vr.account_checks(env, True, ROOT)}
+    assert online["Instagram"].status == "PASS" and "eraof_ai20" in online["Instagram"].detail

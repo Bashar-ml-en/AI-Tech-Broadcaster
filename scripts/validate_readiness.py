@@ -218,10 +218,14 @@ def account_checks(env: Dict[str, str], online: bool, root: Path) -> List[Check]
         "x": "X account + developer app with write access; X_* keys",
         "youtube": "YouTube channel + Google OAuth client; manage.py youtube-auth",
     }
+    composio_ig = bool(env.get("COMPOSIO_API_KEY") and (env.get("COMPOSIO_USER_ID") or env.get("COMPOSIO_INSTAGRAM_ACCOUNT")))
     for name in sorted(KNOWN_PLATFORMS):
         r = results.get(name) or {}
         on = name in enabled
         label = f"{name.capitalize()}{'' if on else ' (not enabled)'}"
+        if name == "instagram" and composio_ig:
+            out.append(_composio_instagram_check(env, online, label))
+            continue
         st = r.get("status", "unconfigured")
         if r.get("configured") and (r.get("valid") or not online):
             status = PASS if online else INFO
@@ -238,6 +242,30 @@ def account_checks(env: Dict[str, str], online: bool, root: Path) -> List[Check]
             out.append(Check("accounts", label, FAIL if on else WARN, "not connected", needs[name]))
 
     return out
+
+
+def _composio_instagram_check(env: Dict[str, str], online: bool, label: str) -> Check:
+    if not online:
+        return Check("accounts", label, INFO, "connected through Composio; run --online to verify")
+    import os
+    keys = ("COMPOSIO_API_KEY", "COMPOSIO_USER_ID", "COMPOSIO_INSTAGRAM_ACCOUNT")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        for k in keys:
+            if env.get(k):
+                os.environ[k] = env[k]
+        from src import publisher_composio
+        snap = publisher_composio.fetch_account_snapshot()
+        return Check("accounts", label, PASS, f"@{snap.get('username')} via Composio, {snap.get('followers')} followers")
+    except Exception as exc:  # noqa: BLE001
+        return Check("accounts", label, FAIL, f"Composio connection failed: {str(exc)[:120]}",
+                     "Check COMPOSIO_API_KEY / COMPOSIO_USER_ID belong to the account holding the Instagram connection")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 # --------------------------------------------------------------------- growth
