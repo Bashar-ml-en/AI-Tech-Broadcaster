@@ -1157,10 +1157,13 @@ def route_format_briefs(
         reels_brief["body_narration"] = f"{reels_brief['body_narration']} {deck['send_line']}".strip()
 
     # Per-platform captions (replaces the shared markdown template), only for formats being produced.
-    from src.caption_writer import write_captions
+    from src.caption_writer import post_pillar, write_captions
     lab = detect_persona(title, url).get("lab", "AI")
     fields = {"title": title, "hook": hook, "mechanism": mechanism, "implication": implication,
               "proof": proof, "question": question, "send_line": deck["send_line"]}
+    fields["pillar"] = post_pillar(fields)  # Launches / How it works / Tools (config/editorial.json)
+    for _b in (post_brief, reels_brief, story_brief):
+        _b["pillar"] = fields["pillar"]
     wanted = (format_target or "all").lower()
     for fmt_key, brief in (("post", post_brief), ("reel", reels_brief), ("story", story_brief)):
         if wanted in ("all", "", fmt_key) or (wanted in ("posts", "carousel") and fmt_key == "post") \
@@ -1614,7 +1617,9 @@ def execute_broadcast_cycle(
                     "curation": selected.get("curation_scores", {}),
                     "script": post_script,
                     "brief": post_brief,
-                    "media_slides": post_slides
+                    "media_slides": post_slides,
+                    "alt_texts": post_brief.get("alt_texts", []),
+                    "pillar": post_brief.get("pillar"),
                 }
             )
 
@@ -1843,7 +1848,8 @@ def execute_broadcast_cycle(
             body=f"{script_post['technical_mechanism']} {script_post['engineering_implication']}",
             cta=script_post["forward_question"],
             captions=brief_post["platform_captions"],
-            payload={"script": script_post, "brief": brief_post, "slides": post_slides}
+            payload={"script": script_post, "brief": brief_post, "slides": post_slides,
+                     "alt_texts": brief_post.get("alt_texts", []), "pillar": brief_post.get("pillar")}
         )
         res_post = _evaluate_and_dispatch_asset(
             post_id=id_post,

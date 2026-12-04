@@ -539,6 +539,18 @@ def cmd_brand_kit() -> int:
     return 1 if problems else 0
 
 
+def cmd_ig_assets() -> int:
+    """Render the Instagram 'Start here' carousel and highlight covers (files only; posts nothing)."""
+    from src import ig_assets
+    out = ig_assets.build_all()
+    for p in out["start_here"]["slides"]:
+        print(f"  start_here  {p}")
+    print(f"  alt texts   {out['start_here']['manifest']}")
+    for k, p in out["highlights"].items():
+        print(f"  highlight   {k:10} {p}")
+    return 0
+
+
 def cmd_dryrun(fmt: str = "all", url: Optional[str] = None) -> int:
     """Run the real content cycle on one official story; publish nothing; write a review page."""
     from src import dryrun
@@ -1089,6 +1101,7 @@ def build_parser() -> argparse.ArgumentParser:
     dig_parser.add_argument("--include-simulated", action="store_true", help="Preview with simulated posts")
     dig_parser.add_argument("--notify", action="store_true", help="Tell the admin's private Telegram chat")
     subparsers.add_parser("brand-kit", help="Build profile images, banners and bios for the new accounts")
+    subparsers.add_parser("ig-assets", help="Render the Instagram 'Start here' carousel and highlight covers (no posting)")
     dry_parser = subparsers.add_parser("dryrun", help="Run one real story end-to-end in simulate mode and build a review page")
     dry_parser.add_argument("--format", choices=["reel", "post", "story", "all"], default="all")
     dry_parser.add_argument("--url", help="Official article URL from `manage.py sources` (default: top fresh story)")
@@ -1200,6 +1213,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_digest(args.include_simulated, args.notify)
     elif args.command == "brand-kit":
         return cmd_brand_kit()
+    elif args.command == "ig-assets":
+        return cmd_ig_assets()
     elif args.command == "dryrun":
         return cmd_dryrun(args.format, args.url)
     elif args.command == "telegram-setup":

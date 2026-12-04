@@ -414,6 +414,7 @@ CTA_VARIANTS: Dict[str, str] = {
     "save": "Save this for later",
 }
 BRAND_HANDLE = (os.getenv("BRAND_HANDLE", "@Eraof_Ai").strip() or "@Eraof_Ai")
+CTA_NOTE = "Facts from official sources. AI-generated visuals."
 
 
 def carousel_size() -> Tuple[int, int]:
@@ -642,6 +643,8 @@ class _DeckRenderer:
         self.dark_bg = _is_dark_rgb(theme["bg_gradient_top"])
         self.paths: List[str] = []
         self.logo = get_circular_logo(size=50)
+        self.handle = BRAND_HANDLE
+        self.cta_note = CTA_NOTE
         if family == "cards":
             self.base = build_styled_background(self.W, self.H, theme, ai_backdrop=ai_backdrop)
         elif family == "editorial":
@@ -749,7 +752,7 @@ class _DeckRenderer:
         d.rounded_rectangle([(self.X0, fy0), (self.X1, fy1)], radius=16, fill=t["card_fill"],
                             outline=t["card_outline"], width=1)
         ff = get_font(22, bold=True)
-        left = self._src(s) if s["kind"] in ("point", "stat", "hook") else BRAND_HANDLE
+        left = self._src(s) if s["kind"] in ("point", "stat", "hook") else self.handle
         d.text((self.X0 + 24, fy0 + 16), left, fill=t["muted_text_rgb"] if s["kind"] != "cover" else t["text_rgb"], font=ff)
         if swipe:
             self._right_text(d, swipe, fy0 + 16, ff, self.accent if _is_dark_rgb(t["card_fill"]) else t["tag_text_rgb"],
@@ -884,9 +887,9 @@ class _DeckRenderer:
         y += 40
         d.line([(self.X0 + 120, y), (self.X1 - 120, y)], fill=t["card_outline"], width=2)
         fh = get_font(52, bold=True)
-        w = self._text_w(d, BRAND_HANDLE, fh)
-        d.text(((self.W - w) // 2, y + 28), BRAND_HANDLE, fill=self.accent if _is_dark_rgb(t["card_fill"]) else t["tag_text_rgb"], font=fh)
-        note = "Facts from official sources. AI-generated visuals."
+        w = self._text_w(d, self.handle, fh)
+        d.text(((self.W - w) // 2, y + 28), self.handle, fill=self.accent if _is_dark_rgb(t["card_fill"]) else t["tag_text_rgb"], font=fh)
+        note = self.cta_note
         fn = get_font(22)
         w = self._text_w(d, note, fn)
         d.text(((self.W - w) // 2, y + 98), note, fill=t["muted_text_rgb"], font=fn)
@@ -914,7 +917,7 @@ class _DeckRenderer:
         fy = self.H - 92
         d.line([(self.X0, fy - 18), (self.X1, fy - 18)], fill=_mix(ink, (128, 128, 128), 0.4), width=1)
         fs = get_font(22)
-        left = self._src(s) if s["kind"] not in ("cover", "cta") else BRAND_HANDLE
+        left = self._src(s) if s["kind"] not in ("cover", "cta") else self.handle
         d.text((self.X0, fy), left, fill=ink, font=fs)
         if s["kind"] != "cta":
             self._right_text(d, "SWIPE  →", fy, get_font(22, bold=True), hi)
@@ -1005,8 +1008,8 @@ class _DeckRenderer:
         y = (self.H - lh * len(lines)) // 2 - 40
         self._cta_icon(d, self.X0 + 60, y - 120, s["variant"], ink, size=110)
         y = self._block(d, self.X0, y, f, lines, size, ink, lh_mult=1.08)
-        d.text((self.X0, y + 40), BRAND_HANDLE, fill=ink, font=get_font(46, bold=True))
-        d.text((self.X0, y + 106), "Facts from official sources. AI-generated visuals.", fill=_mix(ink, bg, 0.3),
+        d.text((self.X0, y + 40), self.handle, fill=ink, font=get_font(46, bold=True))
+        d.text((self.X0, y + 106), self.cta_note, fill=_mix(ink, bg, 0.3),
                font=get_font(22))
         self._save(img, s["index"])
 
@@ -1032,7 +1035,7 @@ class _DeckRenderer:
         d.line([(self.X0, 98), (self.X1, 98)], fill=self.rule, width=2)
         fy = self.H - 86
         d.line([(self.X0, fy - 20), (self.X1, fy - 20)], fill=self.rule, width=2)
-        left = self._src(s) if s["kind"] not in ("cover", "cta") else BRAND_HANDLE
+        left = self._src(s) if s["kind"] not in ("cover", "cta") else self.handle
         d.text((self.X0, fy), left, fill=self.muted, font=_mono_font(22))
         if s["kind"] != "cta":
             self._right_text(d, "SWIPE >>", fy, fm, self.accent)
@@ -1174,8 +1177,8 @@ class _DeckRenderer:
         y = self._block(d, self.X0, y, f, lines, size, self.ink, lh_mult=1.1)
         y += 26
         d.line([(self.X0, y), (self.X1, y)], fill=self.rule, width=1)
-        d.text((self.X0, y + 28), BRAND_HANDLE, fill=self.accent, font=_mono_font(44, True))
-        d.text((self.X0, y + 92), "Facts from official sources. AI-generated visuals.", fill=self.muted,
+        d.text((self.X0, y + 28), self.handle, fill=self.accent, font=_mono_font(44, True))
+        d.text((self.X0, y + 92), self.cta_note, fill=self.muted,
                font=_mono_font(20))
         self._save(img, s["index"])
 
@@ -1217,7 +1220,11 @@ def generate_carousel_deck(
     hero, hero_credit = _source_hero(directive)
     renderer = _DeckRenderer(directive, theme, plan["family"], (width, height), output_prefix,
                              persona["lab"], hero, hero_credit, ai_backdrop)
-    return renderer.render(plan["slides"])
+    paths = renderer.render(plan["slides"])
+    # One alt text per slide, from that slide's own text, carried in the post payload.
+    from src.alt_text import alt_texts
+    directive["alt_texts"] = alt_texts(plan["slides"], handle=renderer.handle, note=renderer.cta_note)
+    return paths
 
 
 def generate_story_slides(

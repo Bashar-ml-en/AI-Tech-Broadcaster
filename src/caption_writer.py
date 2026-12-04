@@ -89,14 +89,16 @@ def _truncate(text: str, limit: int, length=len) -> str:
     return (" ".join(words).rstrip(" ,;:-") + "…") if words else text[: max(0, limit - 1)] + "…"
 
 
-def enforce(platform: str, text: str, *, url: str, lab: str, fmt: str, base_tags: List[str]) -> str:
-    """Apply a platform's hard rules to a caption body."""
+def enforce(platform: str, text: str, *, url: str, lab: str, fmt: str, base_tags: List[str],
+            prefer_base: bool = False) -> str:
+    """Apply a platform's hard rules to a caption body. `prefer_base` puts `base_tags` ahead of tags in the text."""
     rules = PLATFORM_RULES[platform]
     text = strip_markdown(text or "")
 
     # Hashtags: pull them out, dedupe, drop banned, top up from base tags, cap.
     tags: List[str] = []
-    for t in _TAG_RE.findall(text) + base_tags:
+    found = _TAG_RE.findall(text)
+    for t in (base_tags + found if prefer_base else found + base_tags):
         tl = t.lower()
         if tl in BANNED_TAGS.get(platform, set()) or tl in (x.lower() for x in tags):
             continue
@@ -138,6 +140,28 @@ def _base_tags(lab: str, fmt: str) -> List[str]:
     return [t for i, t in enumerate(tags) if t.lower() not in (x.lower() for x in tags[:i])]
 
 
+def post_pillar(f: Dict[str, str]) -> str:
+    """The post's content pillar: `f["pillar"]` when given, else classified from its title and summary."""
+    from src import pillars
+    given = str(f.get("pillar") or "").strip()
+    if given in pillars.pillars():
+        return given
+    summary = " ".join(str(f.get(k) or "") for k in ("hook", "mechanism", "implication"))
+    return pillars.classify(str(f.get("title") or ""), summary)
+
+
+def platform_tags(platform: str, f: Dict[str, str], *, lab: str, fmt: str) -> List[str]:
+    """Base hashtags for one platform. Instagram uses the post's pillar set (led by the lab's tag)."""
+    if platform != "instagram":
+        return _base_tags(lab, fmt)
+    from src import pillars
+    lab_tag = _base_tags(lab, fmt)[0]
+    hi = PLATFORM_RULES["instagram"]["hashtags"][1]
+    picked = pillars.pick_hashtags(post_pillar(f), str(f.get("title") or ""), hi + 3, lead=[lab_tag])
+    banned = BANNED_TAGS.get("instagram", set())
+    return [t for t in picked if t.lower() not in banned][:hi]
+
+
 def deterministic_caption(platform: str, f: Dict[str, str], *, url: str, lab: str, fmt: str) -> str:
     title, hook = f.get("title", ""), f.get("hook", "")
     mech, impl, proof, q = f.get("mechanism", ""), f.get("implication", ""), f.get("proof", ""), f.get("question", "")
@@ -156,7 +180,8 @@ def deterministic_caption(platform: str, f: Dict[str, str], *, url: str, lab: st
     else:  # instagram / facebook
         send = f.get("send_line", "")
         text = "\n\n".join(x for x in (hook or title, mech, proof_line, send or impl, q) if x)
-    return enforce(platform, text, url=url, lab=lab, fmt=fmt, base_tags=_base_tags(lab, fmt))
+    return enforce(platform, text, url=url, lab=lab, fmt=fmt, base_tags=platform_tags(platform, f, lab=lab, fmt=fmt),
+                   prefer_base=platform == "instagram")
 
 
 def _llm_captions(f: Dict[str, str], *, url: str, lab: str, fmt: str, platforms: List[str]) -> Dict[str, str]:
@@ -213,7 +238,8 @@ def write_captions(fields: Dict[str, str], *, url: str, lab: str, fmt: str,
     for p in platforms:
         text = drafted.get(p)
         if text:
-            final = enforce(p, text, url=url, lab=lab, fmt=fmt, base_tags=_base_tags(lab, fmt))
+            final = enforce(p, text, url=url, lab=lab, fmt=fmt, base_tags=platform_tags(p, fields, lab=lab, fmt=fmt),
+                            prefer_base=p == "instagram")
             bad = ungrounded_numbers(final, grounded)
             if not bad:
                 out[p] = final
