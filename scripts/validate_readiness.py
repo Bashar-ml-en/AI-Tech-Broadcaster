@@ -211,12 +211,12 @@ def account_checks(env: Dict[str, str], online: bool, root: Path) -> List[Check]
         return out + [Check("accounts", "Account checks", FAIL, f"could not run: {str(exc)[:100]}")]
 
     needs = {
-        "facebook": "New Page + Meta app; META_PAGE_ID and a long-lived META_PAGE_ACCESS_TOKEN",
-        "instagram": "New IG professional account linked to the Page; META_INSTAGRAM_ACCOUNT_ID (+ R2 media hosting)",
-        "threads": "New Threads profile + Threads API app; THREADS_ACCESS_TOKEN",
-        "tiktok": "New TikTok account; app audit for public posting (else posts are private/inbox drafts)",
-        "x": "New X account + developer app with write access; X_* keys",
-        "youtube": "New YouTube channel + Google OAuth client; YOUTUBE_* refresh token",
+        "facebook": "Brand Page + Meta app; META_PAGE_ID and a long-lived META_PAGE_ACCESS_TOKEN",
+        "instagram": "IG professional account linked to the Page; META_INSTAGRAM_ACCOUNT_ID (+ R2 media hosting)",
+        "threads": "Threads profile + Threads API use case; THREADS_ACCESS_TOKEN",
+        "tiktok": "Re-authorize with manage.py tiktok-auth; app audit for public posting (else private/inbox drafts)",
+        "x": "X account + developer app with write access; X_* keys",
+        "youtube": "YouTube channel + Google OAuth client; manage.py youtube-auth",
     }
     for name in sorted(KNOWN_PLATFORMS):
         r = results.get(name) or {}
@@ -230,7 +230,7 @@ def account_checks(env: Dict[str, str], online: bool, root: Path) -> List[Check]
                 method = env.get("TIKTOK_PUBLISH_METHOD", "").lower()
                 status, detail = WARN, f"token set; method={method or 'auto'}. Unaudited apps post privately or as inbox drafts"
             if name in ("facebook", "instagram", "threads", "tiktok", "x", "youtube"):
-                detail += ". Must belong to the NEW brand account"
+                detail += ". Must be the brand account"
             out.append(Check("accounts", label, status, detail))
         elif r.get("configured"):
             out.append(Check("accounts", label, FAIL, f"token set but rejected ({st}): {str(r.get('note', ''))[:90]}", needs[name]))
