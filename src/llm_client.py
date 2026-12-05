@@ -155,8 +155,11 @@ def _parse_json(text: str) -> Dict[str, Any]:
             data = json.loads(m.group(0))
         except json.JSONDecodeError as exc2:
             raise LLMError(f"LLM returned malformed JSON: {text[:120]!r}") from exc2
+    # Gemini sometimes wraps the object in a one-element list: accept exactly that, nothing looser.
+    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+        data = data[0]
     if not isinstance(data, dict):
-        raise LLMError("LLM JSON output is not an object")
+        raise LLMError(f"LLM JSON output is not an object (got {type(data).__name__})")
     return data
 
 
