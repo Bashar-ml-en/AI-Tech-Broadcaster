@@ -452,6 +452,37 @@ def _source_image(brief: Dict[str, Any], public_dir: Path) -> Tuple[Optional[str
         return None, ""
 
 
+SOURCE_CARD = (960, 760)  # SourceScene card size in px
+
+
+def _make_backdrop(public_dir: Path, image_name: Optional[str]) -> Optional[str]:
+    """Blurred, darkened cover-fit copy of the source image for the card's background.
+    Doing it once here is far cheaper than a CSS blur on every frame. None on failure
+    (the template then falls back to the CSS blur)."""
+    if not image_name:
+        return None
+    try:
+        from PIL import Image, ImageEnhance, ImageFilter
+        img = Image.open(public_dir / image_name).convert("RGB")
+        w, h = SOURCE_CARD
+        scale = max(w / img.width, h / img.height)
+        img = img.resize((max(w, int(img.width * scale)), max(h, int(img.height * scale))), Image.LANCZOS)
+        left, top = (img.width - w) // 2, (img.height - h) // 2
+        img = img.crop((left, top, left + w, top + h)).filter(ImageFilter.GaussianBlur(28))
+        ImageEnhance.Brightness(img).enhance(0.55).save(public_dir / "source_bg.jpg", quality=85)
+        return "source_bg.jpg"
+    except Exception as exc:  # noqa: BLE001
+        logger.info("[VideoV2] backdrop blur skipped (%s)", exc)
+        return None
+
+
+def _gl_flags() -> List[str]:
+    """Chrome GL backend. `angle` (GPU compositing) rendered ~20% faster on the Intel Mac;
+    VIDEO_V2_GL=default leaves Remotion's choice (e.g. on a headless Linux box)."""
+    gl = (os.getenv("VIDEO_V2_GL") or "angle").strip().lower()
+    return [] if gl in ("", "default", "none") else [f"--gl={gl}"]
+
+
 def _run(cmd: List[str], timeout: float) -> Tuple[int, str]:
     """Run in its own process group so a timeout kills node and Chrome too."""
     proc = subprocess.Popen(cmd, cwd=str(REMOTION_DIR), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -489,6 +520,7 @@ def render_reel_v2(brief: Dict[str, Any], audio_path: Any, out_path: Any,
             image_name, credit = _source_image(brief, public_dir)
             props = build_reel_props(brief, _audio_seconds(audio), audio_name, image_name, credit,
                                      word_timings=word_timings)
+            props["sourceBackdrop"] = _make_backdrop(public_dir, image_name)
             logger.info("[VideoV2] captions timed by %s", props["captionTiming"])
             bad = ungrounded_numbers(props, brief)
             if bad:
@@ -499,7 +531,7 @@ def render_reel_v2(brief: Dict[str, Any], audio_path: Any, out_path: Any,
             out.parent.mkdir(parents=True, exist_ok=True)
             tmp_out = Path(tmp) / "reel.mp4"
             cmd = ["npx", "--no", "remotion", "render", "src/index.ts", COMPOSITION_ID, str(tmp_out),
-                   f"--props={props_path}", f"--public-dir={public_dir}", "--log=error"]
+                   f"--props={props_path}", f"--public-dir={public_dir}", "--log=error", *_gl_flags()]
             code, log = _run(cmd, _timeout())
             if code != 0 or not tmp_out.is_file() or tmp_out.stat().st_size < 10_000:
                 logger.warning("[VideoV2] remotion render failed (exit %s): %s", code, log[-1500:])

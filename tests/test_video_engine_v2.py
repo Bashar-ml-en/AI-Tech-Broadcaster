@@ -354,3 +354,55 @@ def test_render_passes_word_timings_into_props(monkeypatch, brief, audio, tmp_pa
     timings = _words([(w, 100 + i * 250) for i, w in enumerate(tokens)])
     assert v2.render_reel_v2(brief, audio, tmp_path / "o.mp4", word_timings=timings)
     assert seen["props"]["captionTiming"] == "words"
+
+
+# --------------------------------------------------------------------------- render speed
+
+def test_backdrop_is_preblurred_at_card_size(tmp_path):
+    from PIL import Image
+    Image.new("RGB", (1600, 1000), (240, 240, 240)).save(tmp_path / "source.png")
+    name = v2._make_backdrop(tmp_path, "source.png")
+    assert name == "source_bg.jpg"
+    bg = Image.open(tmp_path / name)
+    assert bg.size == v2.SOURCE_CARD
+    assert max(bg.getpixel((480, 380))) < 160  # darkened like the old CSS brightness(0.55)
+
+
+def test_backdrop_skipped_without_image(tmp_path):
+    assert v2._make_backdrop(tmp_path, None) is None
+    assert v2._make_backdrop(tmp_path, "missing.png") is None
+
+
+def test_gl_flag_defaults_to_angle_and_can_be_turned_off(monkeypatch):
+    monkeypatch.delenv("VIDEO_V2_GL", raising=False)
+    assert v2._gl_flags() == ["--gl=angle"]
+    monkeypatch.setenv("VIDEO_V2_GL", "default")
+    assert v2._gl_flags() == []
+    monkeypatch.setenv("VIDEO_V2_GL", "swangle")
+    assert v2._gl_flags() == ["--gl=swangle"]
+
+
+def test_render_command_uses_gl_flag_and_backdrop(monkeypatch, brief, audio, tmp_path):
+    from PIL import Image
+    monkeypatch.setattr(v2, "remotion_available", lambda: True)
+    monkeypatch.setattr(v2, "_audio_seconds", lambda p: 25.0)
+    monkeypatch.delenv("VIDEO_V2_GL", raising=False)
+    img = tmp_path / "hero.png"
+    Image.new("RGB", (800, 500), (10, 200, 180)).save(img)
+    b = dict(brief, source_image_path=str(img), source_image_credit="Image: lab")
+    seen = {}
+
+    def fake_run(cmd, timeout):
+        seen["cmd"] = cmd
+        props_arg = next(a for a in cmd if a.startswith("--props="))
+        seen["props"] = json.loads(Path(props_arg.split("=", 1)[1]).read_text())
+        public = Path(next(a for a in cmd if a.startswith("--public-dir=")).split("=", 1)[1])
+        seen["public"] = sorted(p.name for p in public.iterdir())
+        Path(cmd[6]).write_bytes(b"\x00" * 20_000)
+        return 0, ""
+
+    monkeypatch.setattr(v2, "_run", fake_run)
+    assert v2.render_reel_v2(b, audio, tmp_path / "o.mp4")
+    assert "--gl=angle" in seen["cmd"]
+    assert seen["props"]["sourceBackdrop"] == "source_bg.jpg"
+    assert seen["public"] == ["narration.mp3", "source.png", "source_bg.jpg"]

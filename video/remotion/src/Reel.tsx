@@ -32,47 +32,43 @@ const useFontsReady = () => {
   }, [handle]);
 };
 
+// Glows and grid move with transforms only, so Chrome composites them on the GPU
+// (--gl=angle) instead of repainting 1080x1920 gradients every frame.
+const Glow: React.FC<{size: number; x: number; y: number; color: string; stop: number}> = ({size, x, y, color, stop}) => (
+  <div
+    style={{
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      width: size,
+      height: size,
+      transform: `translate3d(${x}px, ${y}px, 0)`,
+      willChange: 'transform',
+      background: `radial-gradient(circle, ${color} 0%, transparent ${stop}%)`,
+    }}
+  />
+);
+
 const Backdrop: React.FC = () => {
   const frame = useCurrentFrame();
   const drift = (speed: number, amp: number) => Math.sin(frame / speed) * amp;
   return (
     <AbsoluteFill style={{backgroundColor: COLORS.ink, overflow: 'hidden'}}>
+      <Glow size={1300} x={-420 + drift(90, 60)} y={-380 + drift(120, 50)} color={`${COLORS.violet}55`} stop={62} />
+      <Glow size={1200} x={1080 + 480 - 1200 - drift(110, 70)} y={1920 + 360 - 1200 - drift(80, 40)} color={`${COLORS.teal}3d`} stop={60} />
+      <Glow size={900} x={1080 + 300 - 900} y={520 + drift(140, 80)} color={`${COLORS.pink}26`} stop={60} />
       <div
         style={{
           position: 'absolute',
-          width: 1300,
-          height: 1300,
-          left: -420 + drift(90, 60),
-          top: -380 + drift(120, 50),
-          background: `radial-gradient(circle, ${COLORS.violet}55 0%, transparent 62%)`,
-        }}
-      />
-      <div
-        style={{
-          position: 'absolute',
-          width: 1200,
-          height: 1200,
-          right: -480 + drift(110, 70),
-          bottom: -360 + drift(80, 40),
-          background: `radial-gradient(circle, ${COLORS.teal}3d 0%, transparent 60%)`,
-        }}
-      />
-      <div
-        style={{
-          position: 'absolute',
-          width: 900,
-          height: 900,
-          right: -300,
-          top: 520 + drift(140, 80),
-          background: `radial-gradient(circle, ${COLORS.pink}26 0%, transparent 60%)`,
-        }}
-      />
-      <AbsoluteFill
-        style={{
+          left: 0,
+          top: -72,
+          width: 1080,
+          height: 1920 + 72,
+          transform: `translate3d(0, ${(frame * 0.6) % 72}px, 0)`,
+          willChange: 'transform',
           backgroundImage:
             'linear-gradient(rgba(255,255,255,0.035) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.035) 1px, transparent 1px)',
           backgroundSize: '72px 72px',
-          backgroundPosition: `0 ${(frame * 0.6) % 72}px`,
         }}
       />
     </AbsoluteFill>

@@ -28,17 +28,25 @@ export const SourceScene: React.FC<{props: ReelProps; duration: number}> = ({pro
           background: COLORS.inkSoft,
         }}
       >
-        <Img
-          src={src}
-          style={{
-            position: 'absolute',
-            inset: -40,
-            width: 'calc(100% + 80px)',
-            height: 'calc(100% + 80px)',
-            objectFit: 'cover',
-            filter: 'blur(28px) brightness(0.55)',
-          }}
-        />
+        {props.sourceBackdrop ? (
+          // Pre-blurred once in Python: a per-frame CSS blur is the costliest effect in the reel.
+          <Img
+            src={staticFile(props.sourceBackdrop)}
+            style={{position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover'}}
+          />
+        ) : (
+          <Img
+            src={src}
+            style={{
+              position: 'absolute',
+              inset: -40,
+              width: 'calc(100% + 80px)',
+              height: 'calc(100% + 80px)',
+              objectFit: 'cover',
+              filter: 'blur(28px) brightness(0.55)',
+            }}
+          />
+        )}
         <Img
           src={src}
           style={{
@@ -47,7 +55,8 @@ export const SourceScene: React.FC<{props: ReelProps; duration: number}> = ({pro
             width: '100%',
             height: '100%',
             objectFit: 'contain',
-            transform: `scale(${scale}) translate(${panX}%, ${panY}%)`,
+            transform: `scale(${scale}) translate3d(${panX}%, ${panY}%, 0)`,
+            willChange: 'transform',
           }}
         />
       </div>

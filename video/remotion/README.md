@@ -43,7 +43,16 @@ npx tsc --noEmit             # typecheck
 ```
 
 `fixtures/sample-brief.json` is a made-up announcement from a fictional lab, for local renders and tests only.
-Rendering a 20 s reel took about 3 minutes on this Intel Mac; Apple Silicon is much faster.
+## Render speed
+
+A 29 s reel renders in about 65 s on this 4-core Intel Mac (110 s before tuning). What made the difference:
+
+- `--gl=angle` (GPU compositing); set `VIDEO_V2_GL=default` to leave Remotion's choice, e.g. on a headless Linux box.
+- The background glows and grid move with `transform` only, so they are composited instead of repainted each frame.
+- The source card's blurred background is made once in Python (`_make_backdrop`) instead of a CSS `blur()` per frame.
+
+Things that did not help here: more than 4 Chrome tabs (`--concurrency`), a faster x264 preset (encoding is not the
+bottleneck), and lower JPEG quality. About 10 s of each render is fixed start-up (webpack bundle from cache, Chrome launch).
 
 ## Licence (checked 2026-12-04, `node_modules/remotion/LICENSE.md`, Remotion 4.0.548)
 

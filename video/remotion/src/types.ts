@@ -35,6 +35,7 @@ export type ReelProps = {
   question: string;
   sourceHost: string;
   sourceImage: string | null; // file name inside the render's public dir
+  sourceBackdrop?: string | null; // pre-blurred copy of sourceImage (optional)
   imageCredit: string;
   audio: string | null; // file name inside the render's public dir
   captions: Caption[];
