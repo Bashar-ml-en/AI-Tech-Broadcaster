@@ -17,7 +17,8 @@ from pathlib import Path
 _GUARD_DIR = Path(__file__).resolve().parent / "_netguard"
 _TMP = Path(tempfile.mkdtemp(prefix="era_tests_"))
 _SECRET = re.compile(r"(_KEY|_TOKEN|_SECRET|_PASSWORD|_OPEN_ID)$|^TELEGRAM_|^META_|^THREADS_|^TIKTOK_|^X_|^YOUTUBE_"
-                     r"|^CLOUDFLARE_|^R2_|^AYRSHARE_|^COMPOSIO_|^FREEVIDEO_|^GEMINI_API|^PEXELS|^PIXABAY|^ELEVENLABS|^POSTIZ")
+                     r"|^CLOUDFLARE_|^R2_|^AYRSHARE_|^COMPOSIO_|^FREEVIDEO_|^GEMINI_API|^PEXELS|^PIXABAY|^ELEVENLABS|^POSTIZ"
+                     r"|^LLM_WRITER_MODELS$|^LLM_JUDGE_MODELS$")
 for _name in [n for n in os.environ if _SECRET.search(n)]:
     del os.environ[_name]
 os.environ.update({

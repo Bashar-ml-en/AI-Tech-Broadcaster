@@ -58,6 +58,9 @@ def run_daily(now: Optional[float] = None, db_path: Optional[str] = None, notify
         lines.append("Drivers: " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in perf["drivers"].items()))
     lines += [f"• {f['text']}" for f in perf.get("findings") or []]
     lines.append("Agents: " + "  ".join(f"{icon.get(v['grade'], '')}{k}" for k, v in (health.get("stages") or {}).items()))
+    if len(health.get("models_24h") or {}) > 1:
+        lines.append("AI models used (quota pool rolled over): "
+                     + ", ".join(f"{m} ×{n}" for m, n in health["models_24h"].items()))
     if health.get("escalate"):
         lines.append("🔴 Failing two days running: " + ", ".join(health["escalate"]))
     card["report"] = _save("evaluation", card, lines, now)

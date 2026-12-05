@@ -1239,6 +1239,14 @@ def stage_rendered_asset(directive: Dict[str, Any]) -> str:
     return upload_res["media_url"]
 
 
+def _with_llm_models(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Note which model answered each AI step so far (the model pool can roll over mid-day)."""
+    used = llm_client.models_used()
+    if used and isinstance(payload, dict) and "llm_models" not in payload:
+        payload = {**payload, "llm_models": used}
+    return payload
+
+
 def _record_post_in_db_raw(
     source_url: str,
     headline: str,
@@ -1264,7 +1272,7 @@ def _record_post_in_db_raw(
             "cta": cta,
             "visual": f"Autonomous {format_type} broadcast asset",
             "captions": json.dumps(captions),
-            "payload": json.dumps(payload)
+            "payload": json.dumps(_with_llm_models(payload))
         }
         with sqlite3.connect(DATABASE_PATH) as conn:
             conn.row_factory = sqlite3.Row
@@ -1532,6 +1540,7 @@ def execute_broadcast_cycle(
         if llm_client.is_configured() and llm_client.quota_blocked_until() and not llm_client.allow_template_fallback():
             logger.error("Broadcast cycle skipped: the AI provider's daily quota is used up. Nothing published.")
             return {"status": "llm_quota_exhausted", "message": "Daily AI quota used up; retrying after it resets."}
+        llm_client.reset_models_used()
         logger.info("=== STARTING 5-STAGE AUTONOMOUS BROADCAST CYCLE (target_format=%s) ===", target_format)
         # The breaking-news fast lane hands over specific, already-ranked official signals.
         candidates = list(candidates_override) if candidates_override else harvest_candidate_stories()

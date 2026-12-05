@@ -119,6 +119,8 @@ DAILY = {"error": {"details": [{"violations": [{"quotaId": "GenerateRequestsPerD
 
 def test_daily_quota_fails_fast_and_is_remembered(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setenv("DIRECTOR_MODEL", "only-model")
+    monkeypatch.setenv("LLM_WRITER_MODELS", "only-model")
     hits = []
     factory = lambda: _client(lambda r: hits.append(1) or httpx.Response(429, json=DAILY))  # noqa: E731
     for _ in range(2):

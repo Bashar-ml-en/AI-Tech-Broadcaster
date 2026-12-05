@@ -64,9 +64,12 @@ def evaluate(now: Optional[float] = None, db_path: Optional[str] = None) -> Dict
     blocked = statuses.get("blocked", 0)
     script_fail = sum(1 for r in rows if "llm" in str(r.get("last_error") or "").lower())
     hook_scores, results = [], []
+    models: Counter = Counter()
     for r in rows:
         try:
-            brief = (json.loads(r.get("post_payload") or "{}").get("brief") or {})
+            payload = json.loads(r.get("post_payload") or "{}")
+            models.update((payload.get("llm_models") or {}).values())
+            brief = (payload.get("brief") or {})
             if isinstance(brief.get("hook_score"), (int, float)):
                 hook_scores.append(float(brief["hook_score"]))
         except (TypeError, ValueError):
@@ -115,5 +118,6 @@ def evaluate(now: Optional[float] = None, db_path: Optional[str] = None) -> Dict
     except OSError:
         pass
     grades = [v["grade"] for v in stages.values()]
-    return {"stages": stages, "escalate": escalate, "posts_24h": len(rows),
+    # Informational only: several models in a day means the free-quota pool rolled over.
+    return {"stages": stages, "escalate": escalate, "posts_24h": len(rows), "models_24h": dict(models),
             "grade": "fail" if "fail" in grades else "warn" if "warn" in grades else "ok"}

@@ -564,6 +564,27 @@ def cmd_dryrun(fmt: str = "all", url: Optional[str] = None) -> int:
     return 0 if summary.get("ok") else 1
 
 
+def cmd_llm_check() -> int:
+    """One tiny call per model in the writer and judge pools: which ones answer on this key today."""
+    from src import llm_client
+    models = llm_client._dedup(llm_client.models_for("script") + llm_client.models_for("reality_judge"))
+    print(f"Checking {len(models)} models with one small call each (counts in the daily AI budget)...")
+    ok = 0
+    for m in models:
+        if llm_client.model_blocked_until(m):
+            print(f"  {m:28s} skipped: already marked out for today")
+            continue
+        try:
+            llm_client.generate_json('Return {"ok": true}', model=m, max_attempts=1, timeout=60.0,
+                                     purpose="llm_check", required_keys=("ok",))
+            ok += 1
+            print(f"  {m:28s} OK")
+        except llm_client.LLMError as exc:
+            print(f"  {m:28s} {str(exc)[:90]}")
+    print(f"{ok}/{len(models)} models answered.")
+    return 0 if ok else 1
+
+
 def cmd_telegram_setup(delete_webhook: bool = False, whoami: bool = False) -> int:
     """Check the brand channel, the bot's rights and the webhook. Never posts anything."""
     from src import telegram_setup as ts
@@ -1105,6 +1126,7 @@ def build_parser() -> argparse.ArgumentParser:
     dry_parser = subparsers.add_parser("dryrun", help="Run one real story end-to-end in simulate mode and build a review page")
     dry_parser.add_argument("--format", choices=["reel", "post", "story", "all"], default="all")
     dry_parser.add_argument("--url", help="Official article URL from `manage.py sources` (default: top fresh story)")
+    subparsers.add_parser("llm-check", help="One small call per AI model in the pools (shows which answer today)")
     tgs_parser = subparsers.add_parser("telegram-setup", help="Check brand channel, bot rights and webhook (never posts)")
     tgs_parser.add_argument("--delete-webhook", action="store_true", help="Remove the Vercel webhook so local polling works")
     tgs_parser.add_argument("--whoami", action="store_true", help="Show your numeric id after you send /start to the bot")
@@ -1217,6 +1239,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_ig_assets()
     elif args.command == "dryrun":
         return cmd_dryrun(args.format, args.url)
+    elif args.command == "llm-check":
+        return cmd_llm_check()
     elif args.command == "telegram-setup":
         return cmd_telegram_setup(delete_webhook=args.delete_webhook, whoami=args.whoami)
     else:

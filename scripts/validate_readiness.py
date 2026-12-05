@@ -139,13 +139,35 @@ def safety_checks(env: Dict[str, str], root: Path) -> List[Check]:
 
 
 # --------------------------------------------------------------------- engine
+def _model_pool_check(env: Dict[str, str]) -> Check:
+    """Free quota is per model: show both pools and which models are out for today."""
+    from src import llm_client
+
+    def pool(name: str, default) -> List[str]:
+        return [m.strip() for m in (env.get(name) or "").split(",") if m.strip()] or list(default)
+
+    writer = llm_client._dedup([(env.get("DIRECTOR_MODEL") or "").strip()]
+                               + pool("LLM_WRITER_MODELS", llm_client.WRITER_MODELS))
+    judge = llm_client._dedup(pool("LLM_JUDGE_MODELS", llm_client.JUDGE_MODELS))
+    blocked = llm_client.blocked_models()
+    def show(models: List[str]) -> str:
+        return ", ".join(f"{m} ({'out: ' + blocked[m]['reason'] if m in blocked else 'ok'})" for m in models)
+    free_w = [m for m in writer if m not in blocked]
+    free_j = [m for m in judge if m not in blocked]
+    detail = f"writer: {show(writer)} | judge: {show(judge)}"
+    if not free_w or not free_j:
+        return Check("engine", "AI model pool", FAIL, "every model in a pool is out of quota today. " + detail,
+                     "Wait for the reset (midnight Pacific) or enable Gemini billing")
+    return Check("engine", "AI model pool", PASS if len(free_w) > 1 and len(free_j) > 1 else WARN,
+                 f"{len(free_w)} writer / {len(free_j)} judge models free today. " + detail,
+                 "" if len(free_w) > 1 else "Only one writer model left today")
+
+
 def engine_checks(env: Dict[str, str], root: Path) -> List[Check]:
     out: List[Check] = []
     if is_set(env, "GEMINI_API_KEY", 20):
         out.append(Check("engine", "Gemini key", PASS, f"Set; model {env.get('DIRECTOR_MODEL') or 'default'}"))
-        out.append(Check("engine", "Gemini quota", WARN,
-                         "Cannot see billing from here. Free tier is ~20 requests/day/model; one post needs ~6",
-                         "Enable billing on the Google AI Studio project (daily posting needs ~60-150 calls)"))
+        out.append(_model_pool_check(env))
     else:
         out.append(Check("engine", "Gemini key", FAIL, "GEMINI_API_KEY missing: nothing can be written (fails closed)",
                          "Add the key to config/.env"))
@@ -157,15 +179,6 @@ def engine_checks(env: Dict[str, str], root: Path) -> List[Check]:
                          "" if limit else "Set LLM_DAILY_CALL_LIMIT so a bug cannot run up the bill"))
     except Exception:  # noqa: BLE001
         pass
-    q = root / "storage" / "llm_quota.json"
-    if q.exists():
-        try:
-            until = float(json.loads(q.read_text()).get("until", 0))
-            if until > time.time():
-                out.append(Check("engine", "Gemini daily limit", WARN, f"Blocked for another {int((until - time.time()) / 60)} min"))
-        except (ValueError, OSError):
-            pass
-
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         try:

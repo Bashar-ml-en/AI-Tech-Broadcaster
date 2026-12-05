@@ -1,7 +1,8 @@
 """
 Shared LLM client for the broadcaster (curation, scriptwriting, judging).
 
-One place for: the model id (DIRECTOR_MODEL), the API key (GEMINI_API_KEY),
+One place for: the model pools (DIRECTOR_MODEL first, then LLM_WRITER_MODELS / LLM_JUDGE_MODELS;
+a model whose free daily quota is used up is skipped for the next), the API key (GEMINI_API_KEY),
 timeouts, retries with exponential backoff on 429/5xx/network errors, and JSON
 parsing. It FAILS CLOSED: callers get an exception, never invented text, so
 the pipeline can refuse to publish instead of falling back to templates.
@@ -44,31 +45,118 @@ def _quota_path() -> Path:
                           str(Path(__file__).resolve().parent.parent / "storage" / "llm_quota.json")))
 
 
-def quota_blocked_until(now: Optional[float] = None) -> Optional[float]:
-    """Timestamp until which the current model is out of daily quota, or None."""
+# Free quota is counted per model, so each role has a pool of models; when one model's daily quota
+# is used up the next one is tried. Judges start on a different model from the writer.
+WRITER_MODELS = ("gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.6-flash",
+                 "gemini-flash-latest", "gemini-3.1-flash-lite")
+JUDGE_MODELS = ("gemini-3.5-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-flash-latest")
+JUDGE_PURPOSES = {"hook_judge", "quality_judge", "reality_judge"}
+
+
+def _env_list(name: str) -> list:
+    return [m.strip() for m in os.getenv(name, "").split(",") if m.strip()]
+
+
+def _dedup(items) -> list:
+    out = []
+    for m in items:
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
+def role_for(purpose: str) -> str:
+    return "judge" if purpose in JUDGE_PURPOSES else "writer"
+
+
+def models_for(purpose: str = "llm") -> list:
+    """The ordered model pool for this purpose (LLM_WRITER_MODELS / LLM_JUDGE_MODELS override)."""
+    if role_for(purpose) == "judge":
+        return _dedup(_env_list("LLM_JUDGE_MODELS") or JUDGE_MODELS)
+    director = os.getenv("DIRECTOR_MODEL", "").strip()
+    return _dedup([director] + (_env_list("LLM_WRITER_MODELS") or list(WRITER_MODELS)))
+
+
+def _load_blocks() -> Dict[str, Dict[str, Any]]:
+    """{model: {"until": ts, "reason": "quota"|"not_found"}}; reads the old single-model format too."""
     try:
         data = json.loads(_quota_path().read_text())
-        until = float(data["until"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return until if data.get("model") == default_model() and until > (now or time.time()) else None
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if "models" in data and isinstance(data["models"], dict):
+        out = {}
+        for m, v in data["models"].items():
+            try:
+                if isinstance(v, dict):
+                    out[m] = {"until": float(v["until"]), "reason": str(v.get("reason", "quota"))}
+                else:
+                    out[m] = {"until": float(v), "reason": "quota"}
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out
+    try:
+        return {str(data["model"]): {"until": float(data["until"]), "reason": "quota"}}
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
+def model_blocked_until(model: str, now: Optional[float] = None) -> Optional[float]:
+    b = _load_blocks().get(model)
+    return b["until"] if b and b["until"] > (now or time.time()) else None
+
+
+def blocked_models(now: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+    now = now or time.time()
+    return {m: b for m, b in _load_blocks().items() if b["until"] > now}
+
+
+def _block_model(model: str, seconds: float, reason: str) -> None:
+    now = time.time()
+    blocks = {m: b for m, b in _load_blocks().items() if b["until"] > now}
+    blocks[model] = {"until": now + seconds, "reason": reason}
+    try:
+        path = _quota_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"models": blocks}))
+    except OSError as exc:
+        logger.warning("[LLM] could not save quota state: %s", exc)
+
+
+def quota_blocked_until(now: Optional[float] = None, purpose: str = "llm") -> Optional[float]:
+    """When EVERY model in the pool is blocked, the time the first one frees up; otherwise None."""
+    untils = [model_blocked_until(m, now) for m in models_for(purpose)]
+    if untils and all(untils):
+        return min(untils)
+    return None
 
 
 def _record_daily_quota(res: httpx.Response, model: str) -> bool:
-    """If this 429 is a per-DAY limit, remember when to try again and return True."""
+    """If this 429 is a per-DAY limit, remember when to try this model again and return True."""
     if res.status_code != 429 or "PerDay" not in res.text:
         return False
     delay = 3600.0
     m = re.search(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', res.text)
     if m:
         delay = min(max(float(m.group(1)), 300.0), 86400.0)
-    try:
-        path = _quota_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"model": model, "until": time.time() + delay}))
-    except OSError as exc:
-        logger.warning("[LLM] could not save quota state: %s", exc)
+    _block_model(model, delay, "quota")
     return True
+
+
+_USED_LOCK = threading.Lock()
+_USED: Dict[str, str] = {}
+
+
+def reset_models_used() -> None:
+    with _USED_LOCK:
+        _USED.clear()
+
+
+def models_used() -> Dict[str, str]:
+    """purpose -> model that answered, since the last reset (the pipeline resets it per cycle)."""
+    with _USED_LOCK:
+        return dict(_USED)
 
 
 _USAGE_LOCK = threading.Lock()
@@ -177,27 +265,62 @@ def generate_json(
     client_factory: Optional[Callable[[], httpx.Client]] = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
-    """Call the configured LLM and return a parsed JSON object, or raise."""
+    """Call the LLM and return a parsed JSON object, or raise.
+
+    Without an explicit `model`, the purpose's model pool is used: a model whose DAILY quota is
+    used up (or that no longer exists) is skipped and the next one is tried. Any other failure
+    raises at once, so a bad prompt never burns through the whole pool.
+    """
     key = _api_key()
     if not key:
         raise LLMUnavailable("GEMINI_API_KEY is not configured")
-    used_model = model or default_model()
-    if used_model == default_model() and quota_blocked_until():
-        raise LLMQuotaExhausted(f"daily quota for {used_model} is used up (free tier is 20 requests/day)")
+    pool = [model] if model else models_for(purpose)
+    available = [m for m in pool if not model_blocked_until(m)]
+    if not available:
+        raise LLMQuotaExhausted(f"all models in the {role_for(purpose)} pool are out of daily quota ({purpose})")
 
     gen_cfg: Dict[str, Any] = {"temperature": temperature, "response_mime_type": "application/json"}
     budget = thinking_budget if thinking_budget is not None else int(os.getenv("GEMINI_THINKING_BUDGET", "0") or 0)
     if budget > 0:
         gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
-    payload: Dict[str, Any] = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen_cfg}
+    base: Dict[str, Any] = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen_cfg}
     if system:
-        payload["systemInstruction"] = {"parts": [{"text": system}]}
-
-    url = GEMINI_ENDPOINT.format(model=used_model)
+        base["systemInstruction"] = {"parts": [{"text": system}]}
     make_client = client_factory or (lambda: httpx.Client(timeout=timeout))
-    last_err: Optional[str] = None
 
-    for attempt in range(1, max_attempts + 1):
+    skipped = []
+    for i, used_model in enumerate(available):
+        try:
+            data = _call_model(used_model, base, key, make_client, max_attempts, required_keys, purpose, sleep)
+        except _SkipModel as exc:
+            skipped.append(f"{used_model}: {exc}")
+            nxt = available[i + 1] if i + 1 < len(available) else None
+            logger.warning("[LLM] %s %s; %s", used_model, exc,
+                           f"trying {nxt}" if nxt else "no model left in the pool")
+            continue
+        with _USED_LOCK:
+            _USED[purpose] = used_model
+        if skipped:
+            logger.info("[LLM] %s answered by %s after skipping %d model(s)", purpose, used_model, len(skipped))
+        return data
+
+    if all("daily quota" in s for s in skipped):
+        raise LLMQuotaExhausted(f"all models in the {role_for(purpose)} pool are out of daily quota ({purpose})")
+    raise LLMError(f"no model in the {role_for(purpose)} pool could answer ({purpose}): " + "; ".join(skipped))
+
+
+class _SkipModel(Exception):
+    """This model can't serve today (daily quota used up, or the id no longer exists)."""
+
+
+def _call_model(used_model, base, key, make_client, max_attempts, required_keys, purpose, sleep):
+    url = GEMINI_ENDPOINT.format(model=used_model)
+    payload = json.loads(json.dumps(base))
+    last_err: Optional[str] = None
+    dropped_thinking = False
+    attempt = 0
+    while attempt < max_attempts:
+        attempt += 1
         _take_budget(purpose)  # every HTTP attempt counts, retries included
         try:
             with make_client() as client:
@@ -214,18 +337,27 @@ def generate_json(
                     raise LLMError(f"LLM output missing keys {missing} ({purpose})")
                 return data
             if _record_daily_quota(res, used_model):
-                raise LLMQuotaExhausted(f"daily quota for {used_model} is used up ({purpose})")
+                raise _SkipModel("daily quota used up")
+            if res.status_code == 404:
+                _block_model(used_model, 86400.0, "not_found")
+                raise _SkipModel("not found (model id retired?)")
+            if (res.status_code == 400 and not dropped_thinking
+                    and "thinkingConfig" in payload["generationConfig"] and "thinking" in res.text.lower()):
+                payload["generationConfig"].pop("thinkingConfig")
+                dropped_thinking = True
+                attempt -= 1  # the same attempt again, without the thinking setting
+                continue
             last_err = f"HTTP {res.status_code}"
             if res.status_code not in RETRY_STATUS:
-                break  # 400/401/403/404: retrying won't help
-        except LLMError:
+                break  # 400/401/403: retrying won't help
+        except (LLMError, _SkipModel):
             raise
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             last_err = f"{type(exc).__name__}"
         if attempt < max_attempts:
             delay = min(20.0, (2 ** (attempt - 1)) * 1.5) + random.uniform(0, 0.5)
-            logger.warning("[LLM] %s attempt %d/%d failed (%s); retrying in %.1fs",
-                           purpose, attempt, max_attempts, last_err, delay)
+            logger.warning("[LLM] %s attempt %d/%d on %s failed (%s); retrying in %.1fs",
+                           purpose, attempt, max_attempts, used_model, last_err, delay)
             sleep(delay)
 
-    raise LLMError(f"LLM call failed for {purpose}: {last_err}")
+    raise LLMError(f"LLM call failed for {purpose} on {used_model}: {last_err}")
