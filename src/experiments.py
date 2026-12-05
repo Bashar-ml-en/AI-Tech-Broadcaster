@@ -50,7 +50,8 @@ logger = logging.getLogger("experiments")
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
-DIMENSIONS: Tuple[str, ...] = ("hook_pattern", "style", "format", "hour_bucket", "source_category", "video_engine")
+DIMENSIONS: Tuple[str, ...] = ("hook_pattern", "style", "format", "hour_bucket", "source_category", "video_engine",
+                               "broll_source")
 HOUR_BUCKETS: Tuple[str, ...] = ("00-05", "06-11", "12-17", "18-23")
 OUTCOME_WINDOW_DAYS = 30
 DECAY_HALF_LIFE_DAYS = 30.0
@@ -210,6 +211,7 @@ def record_post_variants(post_id: int, brief: Dict[str, Any], db_path: Optional[
             "cta_variant": brief.get("cta_variant"),
             "deck_type": brief.get("deck_type"),
             "video_engine": brief.get("video_engine"),  # v1 (ffmpeg/PIL) vs v2 (Remotion)
+            "broll_source": brief.get("broll_source"),  # ai / pexels / pixabay / procedural (v1 reels only)
         }
         for dim, val in candidates.items():
             if val is None or str(val).strip() == "":

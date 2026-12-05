@@ -250,6 +250,7 @@ def _render_multi_scene_reel(
             _, broll_source = get_broll_with_source(theme=style, keywords=keywords, output_path=broll_clip_path,
                                                     duration=6.0, ai_prompt=ai_prompt)
             logger.info("Scene-2 B-roll source: %s", broll_source)
+            brief["broll_source"] = broll_source  # recorded as experiment dimension `broll_source`
 
         if not broll_clip_path.exists() or broll_clip_path.stat().st_size < 1000:
             return False

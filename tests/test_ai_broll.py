@@ -38,6 +38,7 @@ def test_broll_order_ai_then_pexels_then_procedural(monkeypatch, hf, tmp_path):
     assert svc.get_broll_with_source("t", ["gpu"], tmp_path / "c.mp4", ai_prompt="x")[1] == "ai"
     monkeypatch.setattr(ovm, "generate_ai_broll", lambda prompt, out: False)
     monkeypatch.setattr(svc, "PEXELS_API_KEY", "")
+    monkeypatch.setattr(svc, "PIXABAY_API_KEY", "")
     made = []
     monkeypatch.setattr(svc, "generate_procedural_tech_broll", lambda theme, out, duration: made.append(out))
     assert svc.get_broll_with_source("t", ["gpu"], tmp_path / "d.mp4", ai_prompt="x")[1] == "procedural" and made
@@ -48,5 +49,6 @@ def test_ai_errors_never_raise(monkeypatch, hf, tmp_path):
         raise RuntimeError("space down")
     monkeypatch.setattr(ovm, "generate_ai_broll", boom)
     monkeypatch.setattr(svc, "PEXELS_API_KEY", "")
+    monkeypatch.setattr(svc, "PIXABAY_API_KEY", "")
     monkeypatch.setattr(svc, "generate_procedural_tech_broll", lambda theme, out, duration: None)
     assert svc.get_broll_with_source("t", [], tmp_path / "e.mp4", ai_prompt="x")[1] == "procedural"

@@ -67,9 +67,11 @@ def evaluate(now: Optional[float] = None, db_path: Optional[str] = None,
             cause = {"best_format": best, "worst_format": worst}
     try:
         from src import experiments
-        hooks = {k: v for k, v in experiments.arm_stats("hook_pattern", db_path=db).items() if (v.get("n") or 0) >= MIN_POSTS_FOR_CAUSE}
-        if hooks:
-            cause = dict(cause or {}, best_hook=max(hooks, key=lambda k: hooks[k].get("mean") or 0))
+        for dim, key in (("hook_pattern", "best_hook"), ("video_engine", "best_video_engine"),
+                         ("broll_source", "best_broll_source")):
+            arms = {k: v for k, v in experiments.arm_stats(dim, db_path=db).items() if (v.get("n") or 0) >= MIN_POSTS_FOR_CAUSE}
+            if arms:
+                cause = dict(cause or {}, **{key: max(arms, key=lambda k: arms[k].get("mean") or 0)})
     except Exception:  # noqa: BLE001 - experiments data is optional
         pass
 
