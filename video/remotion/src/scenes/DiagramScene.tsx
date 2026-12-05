@@ -57,16 +57,32 @@ export const DiagramScene: React.FC<{props: ReelProps; duration: number}> = ({pr
                   </div>
                 </div>
                 {i < points.length - 1 ? (
-                  <div
-                    style={{
-                      marginLeft: 26,
-                      width: 4,
-                      height: 56 * arrow,
-                      margin: '14px 0 14px 26px',
-                      background: `linear-gradient(${accents[i % 3]}, ${accents[(i + 1) % 3]})`,
-                      borderRadius: 2,
-                    }}
-                  />
+                  <div style={{position: 'relative', height: 84, marginLeft: 24}}>
+                    <div
+                      style={{
+                        position: 'absolute',
+                        top: 12,
+                        left: 0,
+                        width: 6,
+                        height: 50 * arrow,
+                        background: `linear-gradient(${accents[i % 3]}, ${accents[(i + 1) % 3]})`,
+                        borderRadius: 3,
+                      }}
+                    />
+                    <div
+                      style={{
+                        position: 'absolute',
+                        top: 12 + 50 * arrow - 4,
+                        left: -9,
+                        width: 0,
+                        height: 0,
+                        borderLeft: '12px solid transparent',
+                        borderRight: '12px solid transparent',
+                        borderTop: `16px solid ${accents[(i + 1) % 3]}`,
+                        opacity: arrow,
+                      }}
+                    />
+                  </div>
                 ) : null}
               </div>
             );

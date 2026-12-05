@@ -319,7 +319,9 @@ def build_captions_from_words(parts: List[Tuple[str, str]], timings: List[Dict[s
         for group in _chunk_indices([tokens[k] for k in idx]):
             ks = [idx[g] for g in group]
             caps.append({"text": " ".join(tokens[k] for k in ks),
-                         "startMs": int(round(times[ks[0]][0])), "endMs": int(round(times[ks[-1]][1]))})
+                         "startMs": int(round(times[ks[0]][0])), "endMs": int(round(times[ks[-1]][1])),
+                         # per-word start times drive the karaoke highlight in the template
+                         "words": [{"text": tokens[k], "startMs": int(round(times[k][0]))} for k in ks]})
     # Hold each phrase until the next one starts (short pauses), but never more than 0.6 s extra.
     for a, b in zip(caps, caps[1:]):
         a["endMs"] = max(a["startMs"] + 1, min(b["startMs"], a["endMs"] + 600))
@@ -411,6 +413,7 @@ def ungrounded_numbers(props: Dict[str, Any], brief: Dict[str, Any]) -> List[str
     for st in props.get("stats") or []:
         shown += [str(st.get("value")), str(st.get("label"))]
     shown += [str(c.get("text")) for c in props.get("captions") or []]
+    shown += [str(w.get("text")) for c in props.get("captions") or [] for w in c.get("words") or []]
     return sorted({n for n in numbers_in(" ".join(shown)) if n not in reference})
 
 

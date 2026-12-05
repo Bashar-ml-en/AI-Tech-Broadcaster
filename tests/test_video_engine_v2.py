@@ -406,3 +406,30 @@ def test_render_command_uses_gl_flag_and_backdrop(monkeypatch, brief, audio, tmp
     assert "--gl=angle" in seen["cmd"]
     assert seen["props"]["sourceBackdrop"] == "source_bg.jpg"
     assert seen["public"] == ["narration.mp3", "source.png", "source_bg.jpg"]
+
+
+# --------------------------------------------------------------------------- karaoke captions
+
+def test_word_captions_carry_per_word_times(brief):
+    parts = v2.narration_parts(brief)
+    tokens = [w for _, t in parts for w in t.split()]
+    timings = _words([(w, 100 + i * 250) for i, w in enumerate(tokens)])
+    props = v2.build_reel_props(brief, audio_seconds=(100 + len(tokens) * 250) / 1000 + 0.5, word_timings=timings)
+    for cap in props["captions"]:
+        assert " ".join(w["text"] for w in cap["words"]) == cap["text"]
+        assert cap["words"][0]["startMs"] == cap["startMs"]
+        assert [w["startMs"] for w in cap["words"]] == sorted(w["startMs"] for w in cap["words"])
+
+
+def test_estimated_captions_have_no_word_highlight(brief):
+    props = v2.build_reel_props(brief, audio_seconds=25.0)
+    assert all("words" not in c for c in props["captions"])
+
+
+def test_ungrounded_check_covers_karaoke_words(brief):
+    parts = v2.narration_parts(brief)
+    tokens = [w for _, t in parts for w in t.split()]
+    timings = _words([(w, 100 + i * 250) for i, w in enumerate(tokens)])
+    props = v2.build_reel_props(brief, audio_seconds=(100 + len(tokens) * 250) / 1000 + 0.5, word_timings=timings)
+    props["captions"][0]["words"][0]["text"] = "77%"
+    assert v2.ungrounded_numbers(props, brief) == ["77"]

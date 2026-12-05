@@ -10,10 +10,16 @@ export type Scene = {
   duration: number; // frames
 };
 
+export type CaptionWord = {
+  text: string;
+  startMs: number;
+};
+
 export type Caption = {
   text: string;
   startMs: number;
   endMs: number;
+  words?: CaptionWord[]; // present when timed from the TTS word boundaries
 };
 
 export type Stat = {

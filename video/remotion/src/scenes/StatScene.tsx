@@ -16,6 +16,26 @@ const groupBySentence = (stats: Stat[]) => {
   return groups;
 };
 
+// The source sentence with its figures picked out in teal (same text, no new numbers).
+const Highlighted: React.FC<{text: string; values: string[]}> = ({text, values}) => {
+  const escaped = [...values].sort((a, b) => b.length - a.length).map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (!escaped.length) return <>{text}</>;
+  const parts = text.split(new RegExp(`(${escaped.join('|')})`, 'g'));
+  return (
+    <>
+      {parts.map((p, i) =>
+        values.includes(p) ? (
+          <span key={i} style={{color: COLORS.teal, fontWeight: HEAVY}}>
+            {p}
+          </span>
+        ) : (
+          <React.Fragment key={i}>{p}</React.Fragment>
+        ),
+      )}
+    </>
+  );
+};
+
 export const StatScene: React.FC<{props: ReelProps}> = ({props}) => {
   const frame = useCurrentFrame();
   const {fps} = useVideoConfig();
@@ -64,7 +84,7 @@ export const StatScene: React.FC<{props: ReelProps}> = ({props}) => {
               opacity: spring({frame: frame - 12, fps, config: {damping: 20}}),
             }}
           >
-            {g.label}
+            <Highlighted text={g.label} values={g.values} />
           </div>
         </div>
       ))}

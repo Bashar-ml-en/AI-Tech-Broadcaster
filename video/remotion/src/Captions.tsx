@@ -1,7 +1,37 @@
 import React from 'react';
 import {interpolate, useCurrentFrame} from 'remotion';
 import {COLORS, FONT, HEAVY} from './theme';
-import {Caption} from './types';
+import {Caption, CaptionWord} from './types';
+
+// The word being spoken turns teal and lifts slightly (only with word-exact timing).
+const KaraokeWords: React.FC<{words: CaptionWord[]; ms: number}> = ({words, ms}) => {
+  let current = -1;
+  words.forEach((w, i) => {
+    if (w.startMs <= ms) current = i;
+  });
+  return (
+    <>
+      {words.map((w, i) => {
+        const on = i === current;
+        const lift = on ? interpolate(ms - w.startMs, [0, 90], [0, 1], {extrapolateRight: 'clamp'}) : 0;
+        return (
+          <span
+            key={i}
+            style={{
+              display: 'inline-block',
+              color: on ? COLORS.teal : COLORS.white,
+              padding: '0 0.14em',
+              transformOrigin: 'center bottom',
+              transform: `translateY(${-5 * lift}px) scale(${1 + 0.04 * lift})`,
+            }}
+          >
+            {w.text}
+          </span>
+        );
+      })}
+    </>
+  );
+};
 
 // Burned-in captions: one short phrase at a time, timed to the narration.
 // Band sits above the Reels/TikTok bottom UI (safe zone ends ~1500 px).
@@ -43,7 +73,7 @@ export const Captions: React.FC<{captions: Caption[]; fps: number; hookFrames: n
           textShadow: '0 4px 18px rgba(0,0,0,0.5)',
         }}
       >
-        {active.text}
+        {active.words && active.words.length ? <KaraokeWords words={active.words} ms={ms} /> : active.text}
       </div>
     </div>
   );

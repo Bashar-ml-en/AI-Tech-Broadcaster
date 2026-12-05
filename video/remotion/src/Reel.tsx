@@ -6,11 +6,12 @@ import {
   continueRender,
   delayRender,
   interpolate,
+  spring,
   staticFile,
   useCurrentFrame,
   useVideoConfig,
 } from 'remotion';
-import {COLORS, DEMI, FONT, HEAVY} from './theme';
+import {COLORS, DEMI, FONT, GRADIENT, HEAVY} from './theme';
 import {ReelProps, Scene} from './types';
 import {HookScene} from './scenes/HookScene';
 import {SourceScene} from './scenes/SourceScene';
@@ -141,13 +142,41 @@ const renderScene = (scene: Scene, props: ReelProps) => {
   }
 };
 
-const SceneFade: React.FC<{duration: number; children: React.ReactNode}> = ({duration, children}) => {
+// Scenes slide up into place and fade out, instead of a plain cross-fade.
+const SceneFade: React.FC<{duration: number; instant?: boolean; children: React.ReactNode}> = ({duration, instant, children}) => {
   const frame = useCurrentFrame();
-  const opacity = interpolate(frame, [0, 8, duration - 8, duration], [0, 1, 1, 0], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
-  return <AbsoluteFill style={{opacity}}>{children}</AbsoluteFill>;
+  const {fps} = useVideoConfig();
+  const enter = instant ? 1 : spring({frame, fps, config: {damping: 18, stiffness: 140}, durationInFrames: 14});
+  const exit = interpolate(frame, [duration - 7, duration], [1, 0], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'});
+  return (
+    <AbsoluteFill
+      style={{
+        opacity: Math.min(enter * 1.3, 1) * exit,
+        transform: `translate3d(0, ${(1 - enter) * 48 - (1 - exit) * 24}px, 0) scale(${0.985 + 0.015 * enter})`,
+      }}
+    >
+      {children}
+    </AbsoluteFill>
+  );
+};
+
+// Thin progress bar along the top edge: shows how much of the reel is left.
+const Progress: React.FC = () => {
+  const frame = useCurrentFrame();
+  const {durationInFrames} = useVideoConfig();
+  return (
+    <div style={{position: 'absolute', top: 0, left: 0, right: 0, height: 8, background: 'rgba(255,255,255,0.08)'}}>
+      <div
+        style={{
+          height: '100%',
+          width: '100%',
+          transformOrigin: 'left center',
+          transform: `scaleX(${(frame + 1) / durationInFrames})`,
+          background: GRADIENT,
+        }}
+      />
+    </div>
+  );
 };
 
 export const Reel: React.FC<ReelProps> = (props) => {
@@ -158,10 +187,11 @@ export const Reel: React.FC<ReelProps> = (props) => {
       <Backdrop />
       {props.scenes.map((scene, i) => (
         <Sequence key={`${scene.kind}-${i}`} from={scene.from} durationInFrames={scene.duration} name={scene.kind}>
-          <SceneFade duration={scene.duration}>{renderScene(scene, props)}</SceneFade>
+          <SceneFade duration={scene.duration} instant={scene.kind === 'hook'}>{renderScene(scene, props)}</SceneFade>
         </Sequence>
       ))}
       <Chrome props={props} />
+      <Progress />
       <Captions captions={props.captions} fps={fps} hookFrames={props.scenes[0]?.duration ?? 45} />
       {props.audio ? <Html5Audio src={staticFile(props.audio)} /> : null}
     </AbsoluteFill>
