@@ -379,6 +379,10 @@ def judge_resource_reality(
     claims = f"Headline: {headline}\nHook: {hook}\nBody: {body}"
 
     from src import llm_client
+    from src.source_engine import publisher_for_url
+    publisher = publisher_for_url(url)
+    publisher_line = (f"\nVERIFIED PUBLISHER (from our curated source list; naming this publisher is supported "
+                      f"even if the page text omits it): {publisher}\n") if publisher else ""
     if llm_client.is_configured():
         prompt = f"""You are the Reality & Integrity Judge for an AI news channel.
 Check every claim in the CANDIDATE against the PRIMARY SOURCE. Be strict: any number,
@@ -391,7 +395,7 @@ CANDIDATE BROADCAST CLAIMS:
 {claims}
 
 SOURCE URL: {url}
-
+{publisher_line}
 Score 0.0-10.0 (10 = every claim is directly supported; below 8 = anything unsupported).
 Respond strictly with JSON:
 {{"reality_score": <number>, "grounded": <true|false>, "source_tier": "<string>",

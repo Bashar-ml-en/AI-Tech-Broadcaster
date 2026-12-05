@@ -200,6 +200,20 @@ def _probe_duration(audio_path: Path) -> Optional[float]:
     return None
 
 
+def _audio_bytes(data) -> bytes:
+    """Gemini TTS returns audio as raw bytes or as base64 text, depending on the SDK version."""
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    import base64
+    return base64.b64decode(str(data))
+
+
+def _pcm_rate(mime: str) -> str:
+    import re as _re
+    m = _re.search(r"rate=(\d+)", mime or "")
+    return m.group(1) if m else "24000"
+
+
 def _scale_word_timings(words: List[Dict[str, Any]], raw_seconds: Optional[float],
                         final_seconds: Optional[float], expected: float) -> List[Dict[str, Any]]:
     """Map Edge-TTS word times onto the final audio. The DSP is a uniform time stretch, so
@@ -258,9 +272,14 @@ async def synthesize_audio(
                 )
                 if hasattr(interaction, "output_audio") and interaction.output_audio:
                     raw_wav = output_path.with_suffix(".wav")
-                    raw_wav.write_bytes(interaction.output_audio.data)
+                    audio = interaction.output_audio
+                    raw_wav.write_bytes(_audio_bytes(audio.data))
+                    mime = str(getattr(audio, "mime_type", "") or "").lower()
+                    # Raw PCM (audio/L16 or audio/pcm) has no header, so ffmpeg must be told its format.
+                    in_fmt = (["-f", "s16le", "-ar", _pcm_rate(mime), "-ac", "1"]
+                              if ("l16" in mime or "pcm" in mime) else [])
                     subprocess.run(
-                        [ffmpeg_exe, "-y", "-i", str(raw_wav), "-c:a", "libmp3lame", "-b:a", "192k", str(output_path)],
+                        [ffmpeg_exe, "-y", *in_fmt, "-i", str(raw_wav), "-c:a", "libmp3lame", "-b:a", "192k", str(output_path)],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         check=False,

@@ -252,6 +252,34 @@ X_OFFICIAL_HANDLES = [
 ]
 
 
+def publisher_for_url(url: str) -> Optional[str]:
+    """The curated publisher of an article URL (e.g. huggingface.co/Qwen/... -> 'Qwen (Alibaba)').
+
+    This is our own verified source list, so the scriptwriter and the reality judge may both
+    treat the publisher's name as supported even when the page text omits it.
+    """
+    try:
+        parsed = urlparse(url or "")
+    except ValueError:
+        return None
+    host = (parsed.netloc or "").lower().removeprefix("www.")
+    first = (parsed.path or "/").strip("/").split("/")[0].lower()
+    if host == "huggingface.co":
+        for s in SOURCES:
+            if s.kind == "hf_org":
+                m = re.search(r"author=([^&]+)", s.url)
+                if m and m.group(1).lower() == first:
+                    return s.org
+        if first != "blog":
+            return None
+    for s in SOURCES:
+        if s.kind in ("hf_org", "hf_trending", "hf_papers", "hn_front", "x_api", "gh_releases"):
+            continue
+        if (urlparse(s.url).netloc or "").lower().removeprefix("www.") == host:
+            return s.org
+    return None
+
+
 def official_domains() -> set:
     """Domains of every registered source, for quality-gate allowlisting."""
     out = set()

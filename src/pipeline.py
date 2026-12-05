@@ -112,6 +112,13 @@ NEWSROOM INTEGRITY RULES (override everything above):
 - NEVER greet as a company representative ("Hi everyone, X here at Y" is forbidden).
 - Every number you write must appear verbatim in CONTENT. Never invent benchmarks, percentages, or speedups.
 - No hype words the source does not support ("revolutionary", "breaks every benchmark", "SOTA") .
+- Name only companies, products, people and organisations that appear in CONTENT, HEADLINE or
+  PUBLISHER. Never add a parent company, partner or rival the source does not name.
+- Match the source's certainty. If CONTENT says something "reduces" or "improves" a problem, do not
+  write that it "eliminates" or "solves" it, or that it happens "without" the problem. Avoid absolute
+  words (eliminates, zero, never, proves, guarantees, completely, final fix) unless CONTENT uses them.
+- Describe the work in CONTENT's own terms: training vs serving/inference, research vs product,
+  preview vs general availability, hardware spec vs software result. Never swap one for the other.
 """
 STAGING_DIR = root_dir / "storage" / "staging"
 STAGING_DIR.mkdir(parents=True, exist_ok=True)
@@ -662,6 +669,47 @@ def compute_format_affinity_score(candidate: Dict[str, Any], format_type: str) -
     return base + bonus
 
 
+FIDELITY_FIELDS = ("title", "core_hook", "technical_mechanism", "engineering_implication",
+                   "benchmark_or_proof", "send_line", "key_points")
+
+
+def _revise_for_fidelity(script: Dict[str, Any], prompt: str, raw_content: str, names_text: str,
+                         script_keys: tuple, fmt: str) -> Dict[str, Any]:
+    """One rewrite when the draft overstates the source or names a company it doesn't mention.
+
+    Costs one extra AI call only when there is a problem. If the rewrite fails or is no better, the
+    draft goes on and the reality judge decides; this never publishes anything by itself.
+    """
+    from src.grounding import fidelity_issues
+    fields = {k: (" ".join(map(str, script[k])) if isinstance(script.get(k), list) else script.get(k))
+              for k in FIDELITY_FIELDS if script.get(k)}
+    issues = fidelity_issues(fields, raw_content, names_text)
+    if not issues:
+        return script
+    logger.info("[Script] fidelity problems, asking for one rewrite: %s", "; ".join(issues))
+    revise = (prompt + "\n\nYOUR PREVIOUS DRAFT:\n" + json.dumps(script, ensure_ascii=False)
+              + "\n\nFIX ONLY THESE PROBLEMS (say exactly what CONTENT says, no stronger; keep everything else):\n"
+              + "\n".join(f"- {i}" for i in issues) + "\nReturn the full corrected JSON object.")
+    try:
+        revised = llm_client.generate_json(
+            revise,
+            system="You are the Era of AI news desk. You report on AI labs in the third person. Output strictly valid JSON.",
+            temperature=0.1, required_keys=script_keys, purpose=f"scriptwriter_revise:{fmt}",
+        )
+    except (llm_client.LLMUnavailable, llm_client.LLMError) as exc:
+        logger.warning("[Script] fidelity rewrite failed (%s); keeping the draft for the judges", exc)
+        return script
+    rfields = {k: (" ".join(map(str, revised[k])) if isinstance(revised.get(k), list) else revised.get(k))
+               for k in FIDELITY_FIELDS if revised.get(k)}
+    left = fidelity_issues(rfields, raw_content, names_text)
+    if len(left) >= len(issues):
+        logger.info("[Script] rewrite did not reduce the problems; keeping the draft for the judges")
+        return script
+    if left:
+        logger.info("[Script] after rewrite, still: %s", "; ".join(left))
+    return revised
+
+
 def generate_canonical_script(candidate: Dict[str, Any], raw_content: str, format_target: str = "general") -> Dict[str, Any]:
     """
     Agent Step 2: SCRIPTWRITER
@@ -751,16 +799,16 @@ STRICT RULES:
 6. Technical Mechanism: Spoken explanation of why this leap matters in plain, powerful developer terms.
 7. Engineering Implication: What developers can build or automate with this today.
 8. Benchmark: The most striking number that appears verbatim in CONTENT; if none exists, the most concrete capability claim.
-9. Forward Question: Polarizing question for short-form comment debates.
+9. Forward Question: A specific question about this update that invites comments.
 
 Respond with ONLY a valid JSON object matching this schema:
 {{
   "title": "High-impact video headline (5-8 words)",
-  "core_hook": "Explosive 1.5s visual hook readable without sound",
+  "core_hook": "Scroll-stopping 1.5s hook, readable without sound, stating a fact from CONTENT",
   "technical_mechanism": "Spoken-word punchy explanation of the breakthrough",
   "engineering_implication": "What this immediately changes for software developers today",
   "benchmark_or_proof": "Benchmark stat copied from CONTENT, or concrete capability if none",
-  "forward_question": "Polarizing short-form comment debate question",
+  "forward_question": "Specific question about this update that invites comments",
   "send_line": "One quotable plain-language verdict: what this means for the viewer (spoken near the end)"
 }}
 """
@@ -778,6 +826,10 @@ Respond with ONLY a valid JSON object matching this schema:
     from src.persona_manager import detect_persona
     persona = detect_persona(headline, candidate.get("url", ""))
     company_name = persona.get("lab", "the lab")
+    from src.source_engine import publisher_for_url
+    publisher = publisher_for_url(url) or ""
+    if publisher:
+        prompt += f"\nPUBLISHER (verified owner of this source; you may name it): {publisher}\n"
     prompt += NEWSROOM_INTEGRITY_RULES
 
     script_keys = ("title", "core_hook", "technical_mechanism", "engineering_implication",
@@ -791,6 +843,7 @@ Respond with ONLY a valid JSON object matching this schema:
             required_keys=script_keys,
             purpose=f"scriptwriter:{fmt}",
         )
+        script = _revise_for_fidelity(script, prompt, raw_content, f"{headline}\n{publisher}", script_keys, fmt)
         from src import hook_engine
         return hook_engine.improve_hook(script, raw_content, fmt="carousel" if fmt in ("post", "posts", "carousel") else fmt)
     except (llm_client.LLMUnavailable, llm_client.LLMError) as e:
