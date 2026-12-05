@@ -1590,7 +1590,9 @@ def execute_broadcast_cycle(
         if not llm_client.is_configured() and not llm_client.allow_template_fallback():
             logger.error("Broadcast cycle skipped: no LLM configured (set GEMINI_API_KEY). Failing closed; nothing published.")
             return {"status": "llm_unavailable", "message": "No LLM configured; refusing to publish template content."}
-        if llm_client.is_configured() and llm_client.quota_blocked_until() and not llm_client.allow_template_fallback():
+        # Skip when either pool is spent: without the judges every post would be written, rendered and then blocked.
+        if (llm_client.is_configured() and not llm_client.allow_template_fallback()
+                and (llm_client.quota_blocked_until() or llm_client.quota_blocked_until(purpose="reality_judge"))):
             logger.error("Broadcast cycle skipped: the AI provider's daily quota is used up. Nothing published.")
             return {"status": "llm_quota_exhausted", "message": "Daily AI quota used up; retrying after it resets."}
         llm_client.reset_models_used()

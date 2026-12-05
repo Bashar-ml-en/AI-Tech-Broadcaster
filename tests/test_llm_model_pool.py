@@ -140,3 +140,15 @@ def test_daily_budget_cap_still_stops_everything(monkeypatch):
     with pytest.raises(llm_client.LLMQuotaExhausted, match="budget"):
         _call(f, purpose="script")
     assert seen == ["w1"]
+
+
+def test_cycle_skips_when_only_the_judge_pool_is_spent(monkeypatch, tmp_path):
+    import time
+    from src import pipeline
+    for m in ("j1", "j2"):
+        llm_client._block_model(m, 3600, "quota")
+    assert llm_client.quota_blocked_until() is None          # writers still free
+    assert llm_client.quota_blocked_until(purpose="reality_judge") > time.time()
+    monkeypatch.setattr(pipeline, "CYCLE_LOCK_PATH", tmp_path / "l")
+    monkeypatch.setattr(pipeline, "harvest_candidate_stories", lambda: pytest.fail("must not harvest"))
+    assert pipeline.execute_broadcast_cycle("reel")["status"] == "llm_quota_exhausted"
