@@ -163,22 +163,28 @@ def narration_parts(brief: Dict[str, Any]) -> List[Tuple[str, str]]:
     return [(seg, txt) for seg, txt in (("hook", hook), ("body", body), ("cta", cta)) if txt]
 
 
-def _chunk_words(text: str, max_words: int = 4, max_chars: int = 24) -> List[str]:
-    chunks: List[str] = []
-    cur: List[str] = []
-    for w in text.split():
-        trial = " ".join(cur + [w])
+def _chunk_indices(words: List[str], max_words: int = 4, max_chars: int = 24) -> List[List[int]]:
+    """Group word indices into short caption phrases, breaking after punctuation."""
+    chunks: List[List[int]] = []
+    cur: List[int] = []
+    for i, w in enumerate(words):
+        trial = " ".join([words[k] for k in cur] + [w])
         if cur and (len(cur) >= max_words or len(trial) > max_chars):
-            chunks.append(" ".join(cur))
-            cur = [w]
+            chunks.append(cur)
+            cur = [i]
         else:
-            cur.append(w)
+            cur.append(i)
         if re.search(r"[.!?;:,]$", w) and len(cur) >= 2:
-            chunks.append(" ".join(cur))
+            chunks.append(cur)
             cur = []
     if cur:
-        chunks.append(" ".join(cur))
+        chunks.append(cur)
     return chunks
+
+
+def _chunk_words(text: str, max_words: int = 4, max_chars: int = 24) -> List[str]:
+    words = text.split()
+    return [" ".join(words[i] for i in idx) for idx in _chunk_indices(words, max_words, max_chars)]
 
 
 def _weight(chunk: str) -> float:
@@ -212,6 +218,115 @@ def build_captions(parts: List[Tuple[str, str]], audio_seconds: float, lead: flo
     return caps, seg_start
 
 
+def _norm(word: str) -> str:
+    return re.sub(r"[^0-9a-z]", "", str(word).lower())
+
+
+def align_words(tokens: List[str], timings: List[Dict[str, Any]]) -> Tuple[List[Optional[Tuple[float, float]]], float]:
+    """Match narration tokens (with punctuation) to TTS word timings in order.
+    Handles a token spoken as several boundary words ("61.2%" -> "61.2", "%") and several
+    tokens inside one boundary. Returns per-token (startMs, endMs) or None, and the share
+    of tokens matched."""
+    times: List[Optional[Tuple[float, float]]] = [None] * len(tokens)
+    marks: List[Tuple[str, float, float]] = []
+    for t in timings:
+        n, ts, te = _norm(t.get("text", "")), float(t["startMs"]), float(t["endMs"])
+        if n:
+            marks.append((n, ts, te))
+        elif marks:  # a symbol-only boundary ("%") extends the word before it
+            marks[-1] = (marks[-1][0], marks[-1][1], max(marks[-1][2], te))
+    i = j = 0
+    while i < len(tokens) and j < len(marks):
+        t = _norm(tokens[i])
+        if not t:
+            i += 1
+            continue
+        b, bs, be = marks[j]
+        if t == b:
+            times[i] = (bs, be)
+            i += 1
+            j += 1
+            continue
+        if t.startswith(b):  # token spans several boundary words
+            acc, k = b, j
+            while acc != t and k + 1 < len(marks) and t.startswith(acc + marks[k + 1][0]):
+                k += 1
+                acc += marks[k][0]
+            if acc == t:
+                times[i] = (bs, marks[k][2])
+                i += 1
+                j = k + 1
+                continue
+        if b.startswith(t):  # several tokens inside one boundary word
+            acc, k = t, i
+            while acc != b and k + 1 < len(tokens) and b.startswith(acc + _norm(tokens[k + 1])):
+                k += 1
+                acc += _norm(tokens[k])
+            if acc == b:
+                n = k - i + 1
+                for q in range(n):
+                    times[i + q] = (bs + (be - bs) * q / n, bs + (be - bs) * (q + 1) / n)
+                i = k + 1
+                j += 1
+                continue
+        # Mismatch: resync on the nearest exact match a few words ahead, else skip the token.
+        ahead = next((k for k in range(j + 1, min(j + 4, len(marks))) if marks[k][0] == t), None)
+        if ahead is not None:
+            j = ahead
+        else:
+            i += 1
+    spoken = [k for k, tok in enumerate(tokens) if _norm(tok)]
+    coverage = (sum(1 for k in spoken if times[k] is not None) / len(spoken)) if spoken else 0.0
+    # Fill gaps by interpolating between matched neighbours.
+    for k in range(len(times)):
+        if times[k] is None:
+            prev = next((times[q] for q in range(k - 1, -1, -1) if times[q] is not None), None)
+            nxt = next((times[q] for q in range(k + 1, len(times)) if times[q] is not None), None)
+            if prev and nxt:
+                times[k] = (prev[1], max(prev[1], nxt[0]))
+            elif prev:
+                times[k] = (prev[1], prev[1] + 250.0)
+            elif nxt:
+                times[k] = (max(0.0, nxt[0] - 250.0), nxt[0])
+    return times, coverage
+
+
+MIN_WORD_COVERAGE = 0.8
+
+
+def build_captions_from_words(parts: List[Tuple[str, str]], timings: List[Dict[str, Any]]
+                              ) -> Optional[Tuple[List[Dict[str, Any]], Dict[str, int]]]:
+    """Captions timed by the TTS's own word boundaries. None when too few words align
+    (the caller then falls back to the length-based estimate)."""
+    tokens: List[str] = []
+    segs: List[str] = []
+    for seg, text in parts:
+        for w in text.split():
+            tokens.append(w)
+            segs.append(seg)
+    if not tokens or not timings:
+        return None
+    times, coverage = align_words(tokens, timings)
+    if coverage < MIN_WORD_COVERAGE or any(t is None for t in times):
+        logger.info("[VideoV2] word timings cover %.0f%% of the narration; using estimated captions.",
+                    coverage * 100)
+        return None
+    caps: List[Dict[str, Any]] = []
+    seg_start: Dict[str, int] = {}
+    for seg in dict.fromkeys(segs):  # chunk inside each segment, so phrases never straddle hook/body/cta
+        idx = [k for k, s in enumerate(segs) if s == seg]
+        seg_start[seg] = int(round(times[idx[0]][0]))
+        for group in _chunk_indices([tokens[k] for k in idx]):
+            ks = [idx[g] for g in group]
+            caps.append({"text": " ".join(tokens[k] for k in ks),
+                         "startMs": int(round(times[ks[0]][0])), "endMs": int(round(times[ks[-1]][1]))})
+    # Hold each phrase until the next one starts (short pauses), but never more than 0.6 s extra.
+    for a, b in zip(caps, caps[1:]):
+        a["endMs"] = max(a["startMs"] + 1, min(b["startMs"], a["endMs"] + 600))
+    caps[-1]["endMs"] = max(caps[-1]["startMs"] + 1, caps[-1]["endMs"] + 400)
+    return caps, seg_start
+
+
 def plan_scenes(total_frames: int, has_image: bool, has_stats: bool, cta_from: Optional[int]) -> List[Dict[str, Any]]:
     cta_start = total_frames - CTA_MIN_FRAMES
     if cta_from is not None:
@@ -232,7 +347,8 @@ def plan_scenes(total_frames: int, has_image: bool, has_stats: bool, cta_from: O
 
 
 def build_reel_props(brief: Dict[str, Any], audio_seconds: float, audio_file: Optional[str] = "narration.mp3",
-                     image_file: Optional[str] = None, image_credit: str = "") -> Dict[str, Any]:
+                     image_file: Optional[str] = None, image_credit: str = "",
+                     word_timings: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Props for the ReelV2 composition. Raises ValueError when the narration does not fit 45 s."""
     if audio_seconds + 0.3 > MAX_SECONDS:
         raise ValueError(f"narration {audio_seconds:.1f}s is longer than the {MAX_SECONDS:.0f}s reel limit")
@@ -250,7 +366,9 @@ def build_reel_props(brief: Dict[str, Any], audio_seconds: float, audio_file: Op
                         or "What would you build with this?", 160)
 
     parts = narration_parts(brief)
-    captions, seg_start = build_captions(parts, audio_seconds)
+    exact = build_captions_from_words(parts, word_timings) if word_timings else None
+    caption_timing = "words" if exact else "estimate"
+    captions, seg_start = exact or build_captions(parts, audio_seconds)
     cta_from = None
     if "cta" in seg_start:
         cta_from = int(seg_start["cta"] / 1000.0 * FPS)
@@ -276,6 +394,7 @@ def build_reel_props(brief: Dict[str, Any], audio_seconds: float, audio_file: Op
         "imageCredit": _clean(image_credit),
         "audio": audio_file,
         "captions": captions,
+        "captionTiming": caption_timing,
         "scenes": scenes,
         "handle": HANDLE,
         "aiLabel": AI_LABEL,
@@ -349,8 +468,10 @@ def _run(cmd: List[str], timeout: float) -> Tuple[int, str]:
         raise
 
 
-def render_reel_v2(brief: Dict[str, Any], audio_path: Any, out_path: Any) -> Optional[str]:
-    """Render a reel with Remotion. Returns the MP4 path, or None on any failure (caller falls back to v1)."""
+def render_reel_v2(brief: Dict[str, Any], audio_path: Any, out_path: Any,
+                   word_timings: Optional[List[Dict[str, Any]]] = None) -> Optional[str]:
+    """Render a reel with Remotion. Returns the MP4 path, or None on any failure (caller falls back to v1).
+    `word_timings` (from `synthesize_audio(..., word_timings=[])`) makes captions word-exact."""
     try:
         audio = Path(audio_path)
         out = Path(out_path)
@@ -366,7 +487,9 @@ def render_reel_v2(brief: Dict[str, Any], audio_path: Any, out_path: Any) -> Opt
             audio_name = f"narration{audio.suffix.lower() or '.mp3'}"
             shutil.copyfile(audio, public_dir / audio_name)
             image_name, credit = _source_image(brief, public_dir)
-            props = build_reel_props(brief, _audio_seconds(audio), audio_name, image_name, credit)
+            props = build_reel_props(brief, _audio_seconds(audio), audio_name, image_name, credit,
+                                     word_timings=word_timings)
+            logger.info("[VideoV2] captions timed by %s", props["captionTiming"])
             bad = ungrounded_numbers(props, brief)
             if bad:
                 logger.error("[VideoV2] refusing to render numbers not in the brief: %s", bad)
@@ -419,10 +542,11 @@ async def synthesize_reel_v2(brief: Dict[str, Any], output_filename: str) -> Opt
         spoken = dict(brief)
         narration = build_newsroom_script(spoken, persona)  # same narration as v1
         audio_path = STAGING_DIR / f"voice_{output_filename}_v2.mp3"
+        words: List[Dict[str, Any]] = []
         await synthesize_audio(narration, audio_path,
                                voice=persona.get("voice_profile", {}).get("edge_voice", "en-US-AndrewNeural"),
-                               persona=persona)
-        return render_reel_v2(spoken, audio_path, STAGING_DIR / f"{output_filename}.mp4")
+                               persona=persona, word_timings=words)
+        return render_reel_v2(spoken, audio_path, STAGING_DIR / f"{output_filename}.mp4", word_timings=words)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[VideoV2] synthesis failed (%s); falling back to v1.", exc)
         return None

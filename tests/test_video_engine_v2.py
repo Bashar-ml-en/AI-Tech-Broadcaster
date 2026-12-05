@@ -244,3 +244,113 @@ def test_video_engine_is_recorded_as_experiment_dimension():
     arms = experiments.record_post_variants(4242, {"format": "reel", "video_engine": "v2"})
     assert arms["video_engine"] == "v2"
     assert "video_engine" in experiments.DIMENSIONS
+
+
+# --------------------------------------------------------------------------- word-exact captions
+
+def _words(pairs, step=300):
+    """[(text, start_ms)] -> TTS-style word timings."""
+    return [{"text": t, "startMs": s, "endMs": s + step - 20} for t, s in pairs]
+
+
+def test_align_exact_and_split_numbers():
+    tokens = ["Lumen", "scores", "61.2%,", "up", "3x."]
+    timings = _words([("Lumen", 0), ("scores", 300), ("61.2", 600), ("%", 900), ("up", 1200), ("3x", 1500)])
+    times, coverage = v2.align_words(tokens, timings)
+    assert coverage == 1.0
+    assert times[2] == (600, 1180)  # "61.2%," spans two boundary words
+    assert times[4][0] == 1500
+
+
+def test_align_several_tokens_in_one_boundary():
+    tokens = ["state-of-the", "art", "model"]
+    timings = _words([("stateoftheart", 0), ("model", 600)], step=600)
+    times, coverage = v2.align_words(tokens, timings)
+    assert coverage == 1.0
+    assert times[0][0] == 0 and times[1][1] == 580 and times[2][0] == 600
+
+
+def test_align_resyncs_after_an_extra_word():
+    tokens = ["one", "two", "three", "four"]
+    timings = _words([("one", 0), ("uh", 300), ("two", 600), ("three", 900), ("four", 1200)])
+    times, coverage = v2.align_words(tokens, timings)
+    assert coverage == 1.0
+    assert times[1][0] == 600
+
+
+def test_word_captions_drive_props_and_cta(brief):
+    parts = v2.narration_parts(brief)
+    tokens = [w for _, t in parts for w in t.split()]
+    timings = _words([(w.strip(".,!?"), 150 + i * 280) for i, w in enumerate(tokens)])
+    audio_s = (150 + len(tokens) * 280) / 1000 + 0.5
+    props = v2.build_reel_props(brief, audio_seconds=audio_s, word_timings=timings)
+    assert props["captionTiming"] == "words"
+    caps = props["captions"]
+    assert caps[0]["startMs"] == 150
+    starts = {t["startMs"] for t in timings}
+    assert all(c["startMs"] in starts for c in caps)  # every phrase starts exactly on a spoken word
+    cta_first = 150 + (len(tokens) - len(parts[-1][1].split())) * 280
+    assert props["scenes"][-1]["from"] <= int(cta_first / 1000 * 30) + 1
+    assert v2.ungrounded_numbers(props, brief) == []
+
+
+def test_word_captions_fall_back_when_timings_do_not_match(brief):
+    timings = _words([("completely", 0), ("different", 300), ("words", 600)])
+    props = v2.build_reel_props(brief, audio_seconds=25.0, word_timings=timings)
+    assert props["captionTiming"] == "estimate"
+    assert props["captions"]
+
+
+def test_scale_word_timings_uses_measured_ratio_or_filter_factor():
+    from src.video_synthesizer import _scale_word_timings
+    words = [{"text": "hi", "startMs": 1000.0, "endMs": 1500.0}]
+    assert _scale_word_timings(words, 10.0, 9.0, 0.9)[0]["startMs"] == 900      # measured agrees
+    assert _scale_word_timings(words, 10.0, 12.0, 0.9)[0]["startMs"] == 900     # measured off by >5%: implied wins
+    assert _scale_word_timings(words, None, None, 1.0)[0]["endMs"] == 1500
+
+
+def test_synthesize_audio_returns_scaled_word_timings(monkeypatch, tmp_path):
+    import asyncio
+    from src import video_synthesizer as vs
+
+    class FakeCommunicate:
+        def __init__(self, text, voice, rate="+0%", boundary="SentenceBoundary"):
+            assert boundary == "WordBoundary"
+
+        async def stream(self):
+            yield {"type": "audio", "data": b"\x01" * 4000}
+            yield {"type": "WordBoundary", "offset": 1_000_000, "duration": 2_000_000, "text": "Hello"}
+            yield {"type": "WordBoundary", "offset": 4_000_000, "duration": 2_000_000, "text": "world"}
+
+    def fake_ffmpeg(cmd, **kw):
+        Path(cmd[-1]).write_bytes(b"\x02" * 4000)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    durations = {}
+    monkeypatch.setattr(vs.edge_tts, "Communicate", FakeCommunicate)
+    monkeypatch.setattr(vs.subprocess, "run", fake_ffmpeg)
+    monkeypatch.setattr(vs, "_probe_duration", lambda p: durations.setdefault("raw" if "raw_tts" in str(p) else "out",
+                                                                              10.0 if "raw_tts" in str(p) else 9.6))
+    words = []
+    persona = {"voice_profile": {"pitch_factor": 1.0, "tempo": 1.04}}
+    asyncio.run(vs.synthesize_audio("Hello world", tmp_path / "v.mp3", persona=persona, word_timings=words))
+    assert [w["text"] for w in words] == ["Hello", "world"]
+    assert words[0]["startMs"] == 96 and words[1]["startMs"] == 384  # 100 / 400 ms scaled by 0.96
+
+
+def test_render_passes_word_timings_into_props(monkeypatch, brief, audio, tmp_path):
+    _stub_render_env(monkeypatch)
+    seen = {}
+
+    def fake_run(cmd, timeout):
+        props_arg = next(a for a in cmd if a.startswith("--props="))
+        seen["props"] = json.loads(Path(props_arg.split("=", 1)[1]).read_text())
+        Path(cmd[6]).write_bytes(b"\x00" * 20_000)
+        return 0, ""
+
+    monkeypatch.setattr(v2, "_run", fake_run)
+    parts = v2.narration_parts(brief)
+    tokens = [w for _, t in parts for w in t.split()]
+    timings = _words([(w, 100 + i * 250) for i, w in enumerate(tokens)])
+    assert v2.render_reel_v2(brief, audio, tmp_path / "o.mp4", word_timings=timings)
+    assert seen["props"]["captionTiming"] == "words"

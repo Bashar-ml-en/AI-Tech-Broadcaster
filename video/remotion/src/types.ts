@@ -38,6 +38,7 @@ export type ReelProps = {
   imageCredit: string;
   audio: string | null; // file name inside the render's public dir
   captions: Caption[];
+  captionTiming?: "words" | "estimate";
   scenes: Scene[];
   handle: string;
   aiLabel: string;
