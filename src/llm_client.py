@@ -47,9 +47,12 @@ def _quota_path() -> Path:
 
 # Free quota is counted per model, so each role has a pool of models; when one model's daily quota
 # is used up the next one is tried. Judges start on a different model from the writer.
-WRITER_MODELS = ("gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.6-flash",
-                 "gemini-flash-latest", "gemini-3.1-flash-lite")
-JUDGE_MODELS = ("gemini-3.5-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-flash-latest")
+# Full models first; lite models only for the writer (judges keep the stronger models and fail
+# closed when those are all used up, rather than fact-checking with a weaker one).
+WRITER_MODELS = ("gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash",
+                 "gemini-3.8-flash", "gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+JUDGE_MODELS = ("gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash",
+                "gemini-3-flash-preview", "gemini-flash-latest")
 JUDGE_PURPOSES = {"hook_judge", "quality_judge", "reality_judge"}
 
 
