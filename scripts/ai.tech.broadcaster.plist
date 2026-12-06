@@ -7,6 +7,9 @@
 
     <key>ProgramArguments</key>
     <array>
+        <!-- caffeinate -i keeps the Mac from idle-sleeping while the agent runs (closing the lid still sleeps it) -->
+        <string>/usr/bin/caffeinate</string>
+        <string>-i</string>
         <string>/Users/bashar/Projects/AI-Tech-Broadcaster/.venv/bin/python</string>
         <string>/Users/bashar/Projects/AI-Tech-Broadcaster/manage.py</string>
         <string>run</string>

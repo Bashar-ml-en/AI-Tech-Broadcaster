@@ -1022,6 +1022,10 @@ def publish_to_instagram(
     client: Optional[httpx.Client] = None
 ) -> PlatformResult:
     """Publish content specifically to Instagram Professional Account."""
+    from src import publisher_composio
+    if publisher_composio.is_composio_instagram_configured():
+        # Composio holds the Instagram login and uploads local files: no Meta token or R2 needed.
+        return publisher_composio.publish_to_instagram_composio(post_record, media_refs)
     format_type = post_record.get("format_type", "post")
     headline = post_record.get("headline", "AI Intelligence Update")
     caption = build_caption(headline, post_record.get("captions_json"), platform="instagram")

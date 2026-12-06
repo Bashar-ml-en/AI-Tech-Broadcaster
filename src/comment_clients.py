@@ -108,7 +108,14 @@ def _has_x_bearer(creds: Dict[str, str]) -> bool:
     )
 
 
+def _instagram_via_composio() -> bool:
+    from src import publisher_composio
+    return publisher_composio.is_composio_instagram_configured()
+
+
 def _is_platform_configured(platform: str) -> bool:
+    if platform == "instagram" and _instagram_via_composio():
+        return True
     if platform in ("instagram", "facebook"):
         return _is_meta_token_valid(_get_meta_token())
     if platform == "threads":
@@ -300,6 +307,19 @@ def fetch_new_comments(
 def _fetch_instagram_comments(
     client: httpx.Client, media_id: str, since: Optional[str]
 ) -> Dict[str, Any]:
+    if _instagram_via_composio():
+        from src import publisher_composio
+        items = publisher_composio.fetch_comments(media_id)
+        comments = [
+            _normalize_comment(
+                platform="instagram", post_remote_id=media_id, comment_id=str(i.get("id")),
+                author=str(i.get("username") or "instagram_user"), comment_text=str(i.get("text") or "").strip(),
+                created_at=str(i.get("timestamp") or ""), like_count=int(i.get("like_count") or 0), author_followers=0,
+            )
+            for i in items
+            if i.get("id") and str(i.get("text") or "").strip() and _passes_since_filter(str(i.get("timestamp") or ""), since)
+        ]
+        return {"ok": True, "platform": "instagram", "supported": True, "comments": comments, "note": "OK_COMPOSIO"}
     token = _get_meta_token()
     url = f"{_meta_graph_base()}/{media_id}/comments"
     params: Dict[str, Any] = {
@@ -698,6 +718,13 @@ def post_reply(
 def _post_instagram_reply(
     client: httpx.Client, comment_id: str, reply_text: str
 ) -> Dict[str, Any]:
+    if _instagram_via_composio():
+        from src import publisher_composio
+        try:
+            rid = publisher_composio.reply_to_comment(comment_id, reply_text)
+        except publisher_composio.ComposioError as exc:
+            return {"ok": False, "platform": "instagram", "mode": "live", "error": "IG_REPLY_COMPOSIO", "note": str(exc)[:200]}
+        return {"ok": True, "platform": "instagram", "mode": "live", "remote_reply_id": rid, "text": reply_text}
     token = _get_meta_token()
     url = f"{_meta_graph_base()}/{comment_id}/replies"
     resp = client.post(url, data={"message": reply_text, "access_token": token})

@@ -61,3 +61,6 @@ storage/newsletter/
 storage/llm_usage.json
 storage/ops_state.json
 storage/scheduler_pause.json
+
+# Claude Code session worktrees
+.claude/worktrees/

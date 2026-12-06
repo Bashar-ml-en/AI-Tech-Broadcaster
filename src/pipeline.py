@@ -81,9 +81,10 @@ load_dotenv(dotenv_path=env_path)
 logger = logging.getLogger("broadcast_pipeline")
 log_file = root_dir / "storage" / "logs" / "broadcaster.log"
 log_file.parent.mkdir(parents=True, exist_ok=True)
-file_handler = logging.FileHandler(str(log_file), encoding="utf-8")
-file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-logger.addHandler(file_handler)
+from src.log_setup import file_handler as _shared_file_handler  # noqa: E402
+file_handler = _shared_file_handler()
+if file_handler not in logger.handlers and file_handler not in logging.getLogger().handlers:
+    logger.addHandler(file_handler)  # the web app's root logger may already write here
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -112,6 +113,13 @@ NEWSROOM INTEGRITY RULES (override everything above):
 - NEVER greet as a company representative ("Hi everyone, X here at Y" is forbidden).
 - Every number you write must appear verbatim in CONTENT. Never invent benchmarks, percentages, or speedups.
 - No hype words the source does not support ("revolutionary", "breaks every benchmark", "SOTA") .
+- Name only companies, products, people and organisations that appear in CONTENT, HEADLINE or
+  PUBLISHER. Never add a parent company, partner or rival the source does not name.
+- Match the source's certainty. If CONTENT says something "reduces" or "improves" a problem, do not
+  write that it "eliminates" or "solves" it, or that it happens "without" the problem. Avoid absolute
+  words (eliminates, zero, never, proves, guarantees, completely, final fix) unless CONTENT uses them.
+- Describe the work in CONTENT's own terms: training vs serving/inference, research vs product,
+  preview vs general availability, hardware spec vs software result. Never swap one for the other.
 """
 STAGING_DIR = root_dir / "storage" / "staging"
 STAGING_DIR.mkdir(parents=True, exist_ok=True)
@@ -662,6 +670,47 @@ def compute_format_affinity_score(candidate: Dict[str, Any], format_type: str) -
     return base + bonus
 
 
+FIDELITY_FIELDS = ("title", "core_hook", "technical_mechanism", "engineering_implication",
+                   "benchmark_or_proof", "send_line", "key_points")
+
+
+def _revise_for_fidelity(script: Dict[str, Any], prompt: str, raw_content: str, names_text: str,
+                         script_keys: tuple, fmt: str) -> Dict[str, Any]:
+    """One rewrite when the draft overstates the source or names a company it doesn't mention.
+
+    Costs one extra AI call only when there is a problem. If the rewrite fails or is no better, the
+    draft goes on and the reality judge decides; this never publishes anything by itself.
+    """
+    from src.grounding import fidelity_issues
+    fields = {k: (" ".join(map(str, script[k])) if isinstance(script.get(k), list) else script.get(k))
+              for k in FIDELITY_FIELDS if script.get(k)}
+    issues = fidelity_issues(fields, raw_content, names_text)
+    if not issues:
+        return script
+    logger.info("[Script] fidelity problems, asking for one rewrite: %s", "; ".join(issues))
+    revise = (prompt + "\n\nYOUR PREVIOUS DRAFT:\n" + json.dumps(script, ensure_ascii=False)
+              + "\n\nFIX ONLY THESE PROBLEMS (say exactly what CONTENT says, no stronger; keep everything else):\n"
+              + "\n".join(f"- {i}" for i in issues) + "\nReturn the full corrected JSON object.")
+    try:
+        revised = llm_client.generate_json(
+            revise,
+            system="You are the Era of AI news desk. You report on AI labs in the third person. Output strictly valid JSON.",
+            temperature=0.1, required_keys=script_keys, purpose=f"scriptwriter_revise:{fmt}",
+        )
+    except (llm_client.LLMUnavailable, llm_client.LLMError) as exc:
+        logger.warning("[Script] fidelity rewrite failed (%s); keeping the draft for the judges", exc)
+        return script
+    rfields = {k: (" ".join(map(str, revised[k])) if isinstance(revised.get(k), list) else revised.get(k))
+               for k in FIDELITY_FIELDS if revised.get(k)}
+    left = fidelity_issues(rfields, raw_content, names_text)
+    if len(left) >= len(issues):
+        logger.info("[Script] rewrite did not reduce the problems; keeping the draft for the judges")
+        return script
+    if left:
+        logger.info("[Script] after rewrite, still: %s", "; ".join(left))
+    return revised
+
+
 def generate_canonical_script(candidate: Dict[str, Any], raw_content: str, format_target: str = "general") -> Dict[str, Any]:
     """
     Agent Step 2: SCRIPTWRITER
@@ -751,16 +800,16 @@ STRICT RULES:
 6. Technical Mechanism: Spoken explanation of why this leap matters in plain, powerful developer terms.
 7. Engineering Implication: What developers can build or automate with this today.
 8. Benchmark: The most striking number that appears verbatim in CONTENT; if none exists, the most concrete capability claim.
-9. Forward Question: Polarizing question for short-form comment debates.
+9. Forward Question: A specific question about this update that invites comments.
 
 Respond with ONLY a valid JSON object matching this schema:
 {{
   "title": "High-impact video headline (5-8 words)",
-  "core_hook": "Explosive 1.5s visual hook readable without sound",
+  "core_hook": "Scroll-stopping 1.5s hook, readable without sound, stating a fact from CONTENT",
   "technical_mechanism": "Spoken-word punchy explanation of the breakthrough",
   "engineering_implication": "What this immediately changes for software developers today",
   "benchmark_or_proof": "Benchmark stat copied from CONTENT, or concrete capability if none",
-  "forward_question": "Polarizing short-form comment debate question",
+  "forward_question": "Specific question about this update that invites comments",
   "send_line": "One quotable plain-language verdict: what this means for the viewer (spoken near the end)"
 }}
 """
@@ -778,6 +827,10 @@ Respond with ONLY a valid JSON object matching this schema:
     from src.persona_manager import detect_persona
     persona = detect_persona(headline, candidate.get("url", ""))
     company_name = persona.get("lab", "the lab")
+    from src.source_engine import publisher_for_url
+    publisher = publisher_for_url(url) or ""
+    if publisher:
+        prompt += f"\nPUBLISHER (verified owner of this source; you may name it): {publisher}\n"
     prompt += NEWSROOM_INTEGRITY_RULES
 
     script_keys = ("title", "core_hook", "technical_mechanism", "engineering_implication",
@@ -791,6 +844,7 @@ Respond with ONLY a valid JSON object matching this schema:
             required_keys=script_keys,
             purpose=f"scriptwriter:{fmt}",
         )
+        script = _revise_for_fidelity(script, prompt, raw_content, f"{headline}\n{publisher}", script_keys, fmt)
         from src import hook_engine
         return hook_engine.improve_hook(script, raw_content, fmt="carousel" if fmt in ("post", "posts", "carousel") else fmt)
     except (llm_client.LLMUnavailable, llm_client.LLMError) as e:
@@ -1157,10 +1211,13 @@ def route_format_briefs(
         reels_brief["body_narration"] = f"{reels_brief['body_narration']} {deck['send_line']}".strip()
 
     # Per-platform captions (replaces the shared markdown template), only for formats being produced.
-    from src.caption_writer import write_captions
+    from src.caption_writer import post_pillar, write_captions
     lab = detect_persona(title, url).get("lab", "AI")
     fields = {"title": title, "hook": hook, "mechanism": mechanism, "implication": implication,
               "proof": proof, "question": question, "send_line": deck["send_line"]}
+    fields["pillar"] = post_pillar(fields)  # Launches / How it works / Tools (config/editorial.json)
+    for _b in (post_brief, reels_brief, story_brief):
+        _b["pillar"] = fields["pillar"]
     wanted = (format_target or "all").lower()
     for fmt_key, brief in (("post", post_brief), ("reel", reels_brief), ("story", story_brief)):
         if wanted in ("all", "", fmt_key) or (wanted in ("posts", "carousel") and fmt_key == "post") \
@@ -1236,6 +1293,14 @@ def stage_rendered_asset(directive: Dict[str, Any]) -> str:
     return upload_res["media_url"]
 
 
+def _with_llm_models(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Note which model answered each AI step so far (the model pool can roll over mid-day)."""
+    used = llm_client.models_used()
+    if used and isinstance(payload, dict) and "llm_models" not in payload:
+        payload = {**payload, "llm_models": used}
+    return payload
+
+
 def _record_post_in_db_raw(
     source_url: str,
     headline: str,
@@ -1261,7 +1326,7 @@ def _record_post_in_db_raw(
             "cta": cta,
             "visual": f"Autonomous {format_type} broadcast asset",
             "captions": json.dumps(captions),
-            "payload": json.dumps(payload)
+            "payload": json.dumps(_with_llm_models(payload))
         }
         with sqlite3.connect(DATABASE_PATH) as conn:
             conn.row_factory = sqlite3.Row
@@ -1433,6 +1498,7 @@ def _evaluate_and_dispatch_asset(
             return {
                 "post_id": post_id,
                 "overall": "blocked",
+                "reason": reason,
                 "results": [],
                 "timestamp": int(time.time()),
                 "scorecard": gate_res.get("scorecard")
@@ -1498,6 +1564,22 @@ def _evaluate_and_dispatch_asset(
     return dispatch_res
 
 
+# A full post needs roughly this many AI calls (curator, script, revise, hooks, captions, judges).
+CALLS_PER_POST = 10
+
+
+def _ai_budget_problem() -> Optional[str]:
+    """Why a new post should not start: today's call budget or the judge pool can't finish it."""
+    if not llm_client.is_configured() or llm_client.allow_template_fallback():
+        return None
+    limit = llm_client.daily_call_limit()
+    if limit and llm_client.calls_today() + CALLS_PER_POST > limit:
+        return f"only {max(0, limit - llm_client.calls_today())} AI calls left today; a post needs about {CALLS_PER_POST}"
+    if llm_client.quota_blocked_until() or llm_client.quota_blocked_until(purpose="reality_judge"):
+        return "the writer or judge model pool is out of daily quota"
+    return None
+
+
 def execute_broadcast_cycle(
     target_format: Optional[str] = None,
     candidates_override: Optional[List[Dict[str, Any]]] = None,
@@ -1526,9 +1608,12 @@ def execute_broadcast_cycle(
         if not llm_client.is_configured() and not llm_client.allow_template_fallback():
             logger.error("Broadcast cycle skipped: no LLM configured (set GEMINI_API_KEY). Failing closed; nothing published.")
             return {"status": "llm_unavailable", "message": "No LLM configured; refusing to publish template content."}
-        if llm_client.is_configured() and llm_client.quota_blocked_until() and not llm_client.allow_template_fallback():
-            logger.error("Broadcast cycle skipped: the AI provider's daily quota is used up. Nothing published.")
-            return {"status": "llm_quota_exhausted", "message": "Daily AI quota used up; retrying after it resets."}
+        # Skip when either pool is spent: without the judges every post would be written, rendered and then blocked.
+        budget_problem = _ai_budget_problem()
+        if budget_problem:
+            logger.error("Broadcast cycle skipped: %s. Nothing published.", budget_problem)
+            return {"status": "llm_quota_exhausted", "message": f"Skipped: {budget_problem}; retrying after it resets."}
+        llm_client.reset_models_used()
         logger.info("=== STARTING 5-STAGE AUTONOMOUS BROADCAST CYCLE (target_format=%s) ===", target_format)
         # The breaking-news fast lane hands over specific, already-ranked official signals.
         candidates = list(candidates_override) if candidates_override else harvest_candidate_stories()
@@ -1593,6 +1678,10 @@ def execute_broadcast_cycle(
             briefs = route_format_briefs(post_script, selected, format_target="post")
             post_brief = briefs["post"]
             post_style = _resolve_render_style(post_brief, "post")
+            if llm_client.quota_blocked_until(purpose="reality_judge"):
+                # The judges can't clear it today: don't spend a render on a post that would be blocked.
+                logger.error("post not rendered: the judge model pool ran out of quota mid-cycle.")
+                return {"status": "llm_quota_exhausted", "message": "Judge pool out of quota before render; nothing rendered."}
 
             logger.info("Generating 7-Page Poster Carousel Deck for **POST** (Style Theme: %s)...", post_style.upper())
             post_slides = _render_deck_with_style(generate_carousel_deck, post_brief, f"post_deck_{timestamp}", post_style)
@@ -1614,7 +1703,9 @@ def execute_broadcast_cycle(
                     "curation": selected.get("curation_scores", {}),
                     "script": post_script,
                     "brief": post_brief,
-                    "media_slides": post_slides
+                    "media_slides": post_slides,
+                    "alt_texts": post_brief.get("alt_texts", []),
+                    "pillar": post_brief.get("pillar"),
                 }
             )
 
@@ -1656,13 +1747,31 @@ def execute_broadcast_cycle(
             briefs = route_format_briefs(reel_script, selected, format_target="reel")
             reel_brief = briefs["reel"]
             reel_style = _resolve_render_style(reel_brief, "reel")
+            if llm_client.quota_blocked_until(purpose="reality_judge"):
+                # The judges can't clear it today: don't spend a render on a post that would be blocked.
+                logger.error("reel not rendered: the judge model pool ran out of quota mid-cycle.")
+                return {"status": "llm_quota_exhausted", "message": "Judge pool out of quota before render; nothing rendered."}
 
             logger.info("Synthesizing 9:16 Vertical Motion Video for **REELS** (Style Theme: %s)...", reel_style.upper())
             reel_video_path = ""
-            try:
-                reel_video_path = asyncio.run(synthesize_broadcast_video(reel_brief, f"reel_clip_{timestamp}"))
-            except Exception as vid_err:
-                logger.warning("Reel synthesis exception: %s", vid_err)
+            # VIDEO_ENGINE=v1 (default) | v2 (Remotion) | ab. v2 falls back to v1 on any failure;
+            # the engine actually used is recorded as experiment dimension `video_engine`.
+            from src.video_engine_v2 import choose_video_engine, synthesize_reel_v2
+            video_engine = choose_video_engine()
+            if video_engine == "v2":
+                try:
+                    reel_video_path = asyncio.run(synthesize_reel_v2(reel_brief, f"reel_clip_{timestamp}_v2")) or ""
+                except Exception as vid_err:
+                    logger.warning("Reel v2 synthesis exception: %s", vid_err)
+                if not reel_video_path:
+                    logger.warning("Reel v2 renderer unavailable or failed; falling back to v1.")
+                    video_engine = "v1"
+            if not reel_video_path:
+                try:
+                    reel_video_path = asyncio.run(synthesize_broadcast_video(reel_brief, f"reel_clip_{timestamp}"))
+                except Exception as vid_err:
+                    logger.warning("Reel synthesis exception: %s", vid_err)
+            reel_brief["video_engine"] = video_engine
 
             if not reel_video_path or not Path(reel_video_path).exists():
                 logger.warning("Reel synthesis produced no file. Recording failed render.")
@@ -1843,7 +1952,8 @@ def execute_broadcast_cycle(
             body=f"{script_post['technical_mechanism']} {script_post['engineering_implication']}",
             cta=script_post["forward_question"],
             captions=brief_post["platform_captions"],
-            payload={"script": script_post, "brief": brief_post, "slides": post_slides}
+            payload={"script": script_post, "brief": brief_post, "slides": post_slides,
+                     "alt_texts": brief_post.get("alt_texts", []), "pillar": brief_post.get("pillar")}
         )
         res_post = _evaluate_and_dispatch_asset(
             post_id=id_post,

@@ -244,7 +244,13 @@ def _render_multi_scene_reel(
             )
 
         if not broll_ready:
-            get_or_create_broll_clip(theme=style, keywords=keywords, output_path=broll_clip_path, duration=6.0)
+            from src.stock_video_client import get_broll_with_source
+            ai_prompt = (f"Abstract cinematic visual about {', '.join(keywords[:3]) or 'artificial intelligence'}, "
+                         f"no text, no logos, no people, dark tech studio, {style} lighting, vertical 9:16")
+            _, broll_source = get_broll_with_source(theme=style, keywords=keywords, output_path=broll_clip_path,
+                                                    duration=6.0, ai_prompt=ai_prompt)
+            logger.info("Scene-2 B-roll source: %s", broll_source)
+            brief["broll_source"] = broll_source  # recorded as experiment dimension `broll_source`
 
         if not broll_clip_path.exists() or broll_clip_path.stat().st_size < 1000:
             return False

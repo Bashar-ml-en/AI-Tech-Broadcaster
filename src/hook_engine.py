@@ -22,7 +22,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from src import llm_client
-from src.grounding import ungrounded_numbers
+from src.grounding import overstated_terms, unsupported_orgs, ungrounded_numbers
 
 logger = logging.getLogger("hook_engine")
 
@@ -57,6 +57,15 @@ def hook_problems(hook: str, grounded: List[str]) -> List[str]:
         problems.append(f"ungrounded numbers {bad_nums}")
     if hook.count("!") > 1:
         problems.append("too many exclamation marks")
+    # grounded[0] is the source text: absolute words and company names must come from it
+    # (company names may also come from the script's own grounded fields, e.g. the title).
+    source = grounded[0] if grounded else ""
+    over = overstated_terms(hook, source)
+    if over:
+        problems.append(f"states more than the source ({', '.join(over)})")
+    orgs = unsupported_orgs(hook, "\n".join(grounded))
+    if orgs:
+        problems.append(f"names companies the source doesn't ({', '.join(orgs)})")
     return problems
 
 

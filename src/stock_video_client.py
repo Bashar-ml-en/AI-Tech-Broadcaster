@@ -25,6 +25,17 @@ BROLL_DIR.mkdir(parents=True, exist_ok=True)
 PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "").strip()
 PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
 
+# Stock sources we may use in published reels, with the licence that allows commercial use
+# without attribution. A source that is not listed here is never queried.
+STOCK_SOURCE_LICENCES = {
+    "pexels": "Pexels License (https://www.pexels.com/license/)",
+    "pixabay": "Pixabay Content License (https://pixabay.com/service/license-summary/)",
+}
+STOCK_TIMEOUT_S = 10.0
+MAX_STOCK_QUERIES = 3       # keywords tried per source, so one reel never spends minutes searching
+MAX_DOWNLOADS_PER_QUERY = 2
+MIN_BROLL_HEIGHT = 720
+
 KEYWORD_MAPPINGS = {
     "gpu": ["gpu chip", "computer hardware", "server room", "technology"],
     "nvidia": ["graphics card", "datacenter", "computer circuit", "server rack"],
@@ -114,6 +125,55 @@ def search_pexels_videos(
         logger.warning("[StockVideo] Pexels API query failed for '%s': %s", query, e)
 
     return []
+
+
+def _pick_pixabay_file(videos: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Prefer the 'large' rendition, then 'medium', each only if it is at least 720 px tall."""
+    for size in ("large", "medium"):
+        f = videos.get(size) or {}
+        if f.get("url") and int(f.get("height") or 0) >= MIN_BROLL_HEIGHT:
+            return f
+    return None
+
+
+def search_pixabay_videos(
+    query: str,
+    per_page: int = 5,
+    api_key: Optional[str] = None,
+    min_duration: float = 0.0,
+    client: Optional[httpx.Client] = None,
+) -> List[Dict[str, Any]]:
+    """Query the Pixabay video API. Returns [{source, id, url, width, height, duration}],
+    tallest first, only renditions >= 720 px tall and clips at least `min_duration` long.
+    Never raises; the API key is never logged (Pixabay takes it in the query string)."""
+    key = api_key or PIXABAY_API_KEY
+    if not key or not query or "pixabay" not in STOCK_SOURCE_LICENCES:
+        return []
+    params = {"key": key, "q": query[:100], "per_page": max(3, min(200, int(per_page))),
+              "safesearch": "true", "video_type": "film"}
+    own = client is None
+    http = client or httpx.Client(timeout=STOCK_TIMEOUT_S)
+    try:
+        resp = http.get("https://pixabay.com/api/videos/", params=params)
+        if resp.status_code != 200:
+            logger.warning("[StockVideo] Pixabay search for '%s' returned HTTP %s", query, resp.status_code)
+            return []
+        out: List[Dict[str, Any]] = []
+        for hit in resp.json().get("hits", []):
+            if float(hit.get("duration") or 0) < min_duration:
+                continue
+            f = _pick_pixabay_file(hit.get("videos") or {})
+            if f:
+                out.append({"source": "pixabay", "id": hit.get("id"), "url": f["url"],
+                            "width": int(f.get("width") or 0), "height": int(f.get("height") or 0),
+                            "duration": float(hit.get("duration") or 0)})
+        return sorted(out, key=lambda v: -v["height"])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[StockVideo] Pixabay search for '%s' failed: %s", query, type(e).__name__)
+        return []
+    finally:
+        if own:
+            http.close()
 
 
 def download_and_format_broll(
@@ -231,6 +291,33 @@ def generate_procedural_tech_broll(
         return False
 
 
+def get_broll_with_source(
+    theme: str,
+    keywords: List[str],
+    output_path: Path,
+    duration: float = 6.0,
+    ai_prompt: Optional[str] = None,
+):
+    """
+    Free b-roll in order of preference, returning (path, source):
+      1. "ai"         one short AI clip a day from a free Hugging Face Space (when quota allows),
+      2. "pexels"     real stock footage (free API key),
+      3. "pixabay"    real stock footage (free API key; landscape clips are centre-cropped to 9:16),
+      4. "procedural" generated tech motion canvas (always works).
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if ai_prompt:
+        try:
+            from src import open_video_models
+            if open_video_models.generate_ai_broll(ai_prompt, output_path):
+                logger.info("[StockVideo] AI b-roll from Hugging Face: %s", output_path.name)
+                return output_path, "ai"
+        except Exception as exc:  # noqa: BLE001 - AI b-roll is optional
+            logger.warning("[StockVideo] AI b-roll skipped: %s", exc)
+    path = get_or_create_broll_clip(theme, keywords, output_path, duration)
+    return path, getattr(get_or_create_broll_clip, "last_source", "procedural")
+
+
 def get_or_create_broll_clip(
     theme: str,
     keywords: List[str],
@@ -242,16 +329,24 @@ def get_or_create_broll_clip(
     and seamlessly falls back to procedural high-definition motion canvas.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    get_or_create_broll_clip.last_source = "procedural"
 
-    # 1. Try Pexels if API key is present
-    if PEXELS_API_KEY and keywords:
-        for query in keywords:
-            videos = search_pexels_videos(query, orientation="portrait", per_page=3)
-            for v in videos:
-                ok = download_and_format_broll(v["url"], output_path, target_duration=duration)
-                if ok:
-                    logger.info("[StockVideo] Downloaded real B-roll from Pexels for '%s': %s", query, output_path.name)
-                    return output_path
+    # 1. Stock footage: Pexels (if a key exists), then Pixabay. Bounded and fail-soft.
+    def _try(source: str, search) -> bool:
+        if source not in STOCK_SOURCE_LICENCES:
+            return False
+        for query in keywords[:MAX_STOCK_QUERIES]:
+            for v in search(query)[:MAX_DOWNLOADS_PER_QUERY]:
+                if download_and_format_broll(v["url"], output_path, target_duration=duration):
+                    logger.info("[StockVideo] B-roll from %s for '%s': %s", source, query, output_path.name)
+                    get_or_create_broll_clip.last_source = source
+                    return True
+        return False
+
+    if keywords and PEXELS_API_KEY and _try("pexels", lambda q: search_pexels_videos(q, orientation="portrait", per_page=3)):
+        return output_path
+    if keywords and PIXABAY_API_KEY and _try("pixabay", lambda q: search_pixabay_videos(q, per_page=5, min_duration=duration)):
+        return output_path
 
     # 2. Procedural Fallback
     logger.info("[StockVideo] Synthesizing procedural HD B-roll for theme '%s'...", theme)

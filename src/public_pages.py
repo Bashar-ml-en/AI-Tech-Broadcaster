@@ -5,6 +5,7 @@ Public pages the platforms and the audience need:
   /terms          terms of service
   /data-deletion  how to have data deleted (Meta app requirement)
   /links          link-in-bio: newsletter signup, every connected channel, sponsor contact
+  / (brand host)  home page: the link-in-bio plus the latest published stories (title + source link)
 
 Plain HTML, no database reads, no environment values other than the public settings
 below. Pages never include tokens, ids or anything from config/.env except:
@@ -134,7 +135,19 @@ Newsletter subscribers can unsubscribe from any email, which deletes the address
     return _page("Data deletion", body)
 
 
-def links_page() -> str:
+def home_page(latest: List[Tuple[str, str]]) -> str:
+    """The brand domain's home: link-in-bio plus the latest published stories (headline, source link)."""
+    body = links_page(body_only=True)
+    items = [(t, _safe_url(u)) for t, u in latest if t]
+    if items:
+        lis = "".join(f'<li><a href="{_e(u)}" rel="noopener">{_e(t)}</a></li>' if u else f"<li>{_e(t)}</li>"
+                      for t, u in items[:8])
+        body = body.replace("<h2>", f'<h2>Latest fact-checked stories</h2><ul>{lis}</ul><h2>', 1) \
+            if "<h2>" in body else body + f"<h2>Latest fact-checked stories</h2><ul>{lis}</ul>"
+    return _page(brand_name(), body)
+
+
+def links_page(body_only: bool = False) -> str:
     name, handle = _e(brand_name()), _e(brand_handle())
     parts = [f"<h1>{name}</h1>",
              f'<p class="muted">AI updates for builders, from official sources only. {handle} everywhere.</p>']
@@ -155,4 +168,4 @@ def links_page() -> str:
                      "Sponsored posts are always labelled.</p>")
     parts.append(f'<p class="muted">Made with AI tools; every post links to its source. <a href="{_e(site_url())}/links">'
                  f"{_e(site_url().replace('https://', ''))}/links</a></p>")
-    return _page("Links", "".join(parts))
+    return "".join(parts) if body_only else _page("Links", "".join(parts))

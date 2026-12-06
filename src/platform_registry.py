@@ -226,7 +226,7 @@ REGISTRY: Dict[str, PlatformAdapter] = {
     "instagram": PlatformAdapter(
         name="instagram",
         publish_fn="src.publisher_meta:publish_to_instagram",
-        configured_fn="src.publisher_meta:is_meta_configured",
+        configured_fn="src.publisher_composio:is_instagram_configured",  # Composio or Meta token
         formats=ALL_FORMATS,
         invoke=_invoke_media_refs,
         not_configured_message="Meta credentials missing in live mode.",

@@ -725,6 +725,9 @@ def ingest_and_queue_comments(
                     continue
                 if pub_status not in ("published", "simulated", "skipped", ""):
                     continue
+                if not allow_simulated and (pub_status != "published" or "_sim_" in str(remote_id)):
+                    # Skipped/simulated results carry fake ids (ig_sim_*): never query the API for them.
+                    continue
 
                 if platform == "tiktok":
                     tt_res = fetch_new_comments("tiktok", remote_id, allow_simulated=allow_simulated, client=client)

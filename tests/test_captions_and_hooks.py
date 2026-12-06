@@ -93,7 +93,7 @@ def test_improve_hook_picks_best_valid_variant(monkeypatch):
 
     monkeypatch.setattr(llm_client, "generate_json", fake)
     script = {"title": FIELDS["title"], "core_hook": FIELDS["hook"], "benchmark_or_proof": FIELDS["proof"]}
-    out = hook_engine.improve_hook(script, "DeepSeek V5 scores 71.2% on SWE-bench Verified.", fmt="reel")
+    out = hook_engine.improve_hook(script, "DeepSeek V5, on Hugging Face, scores 71.2% on SWE-bench Verified.", fmt="reel")
     assert out["core_hook"].startswith("71.2%")
     assert out["hook_pattern"] == "stat"
     assert calls == ["hook_generate", "hook_judge"]

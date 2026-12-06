@@ -139,13 +139,35 @@ def safety_checks(env: Dict[str, str], root: Path) -> List[Check]:
 
 
 # --------------------------------------------------------------------- engine
+def _model_pool_check(env: Dict[str, str]) -> Check:
+    """Free quota is per model: show both pools and which models are out for today."""
+    from src import llm_client
+
+    def pool(name: str, default) -> List[str]:
+        return [m.strip() for m in (env.get(name) or "").split(",") if m.strip()] or list(default)
+
+    writer = llm_client._dedup([(env.get("DIRECTOR_MODEL") or "").strip()]
+                               + pool("LLM_WRITER_MODELS", llm_client.WRITER_MODELS))
+    judge = llm_client._dedup(pool("LLM_JUDGE_MODELS", llm_client.JUDGE_MODELS))
+    blocked = llm_client.blocked_models()
+    def show(models: List[str]) -> str:
+        return ", ".join(f"{m} ({'out: ' + blocked[m]['reason'] if m in blocked else 'ok'})" for m in models)
+    free_w = [m for m in writer if m not in blocked]
+    free_j = [m for m in judge if m not in blocked]
+    detail = f"writer: {show(writer)} | judge: {show(judge)}"
+    if not free_w or not free_j:
+        return Check("engine", "AI model pool", FAIL, "every model in a pool is out of quota today. " + detail,
+                     "Wait for the reset (midnight Pacific) or enable Gemini billing")
+    return Check("engine", "AI model pool", PASS if len(free_w) > 1 and len(free_j) > 1 else WARN,
+                 f"{len(free_w)} writer / {len(free_j)} judge models free today. " + detail,
+                 "" if len(free_w) > 1 else "Only one writer model left today")
+
+
 def engine_checks(env: Dict[str, str], root: Path) -> List[Check]:
     out: List[Check] = []
     if is_set(env, "GEMINI_API_KEY", 20):
         out.append(Check("engine", "Gemini key", PASS, f"Set; model {env.get('DIRECTOR_MODEL') or 'default'}"))
-        out.append(Check("engine", "Gemini quota", WARN,
-                         "Cannot see billing from here. Free tier is ~20 requests/day/model; one post needs ~6",
-                         "Enable billing on the Google AI Studio project (daily posting needs ~60-150 calls)"))
+        out.append(_model_pool_check(env))
     else:
         out.append(Check("engine", "Gemini key", FAIL, "GEMINI_API_KEY missing: nothing can be written (fails closed)",
                          "Add the key to config/.env"))
@@ -157,15 +179,6 @@ def engine_checks(env: Dict[str, str], root: Path) -> List[Check]:
                          "" if limit else "Set LLM_DAILY_CALL_LIMIT so a bug cannot run up the bill"))
     except Exception:  # noqa: BLE001
         pass
-    q = root / "storage" / "llm_quota.json"
-    if q.exists():
-        try:
-            until = float(json.loads(q.read_text()).get("until", 0))
-            if until > time.time():
-                out.append(Check("engine", "Gemini daily limit", WARN, f"Blocked for another {int((until - time.time()) / 60)} min"))
-        except (ValueError, OSError):
-            pass
-
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         try:
@@ -211,17 +224,21 @@ def account_checks(env: Dict[str, str], online: bool, root: Path) -> List[Check]
         return out + [Check("accounts", "Account checks", FAIL, f"could not run: {str(exc)[:100]}")]
 
     needs = {
-        "facebook": "New Page + Meta app; META_PAGE_ID and a long-lived META_PAGE_ACCESS_TOKEN",
-        "instagram": "New IG professional account linked to the Page; META_INSTAGRAM_ACCOUNT_ID (+ R2 media hosting)",
-        "threads": "New Threads profile + Threads API app; THREADS_ACCESS_TOKEN",
-        "tiktok": "New TikTok account; app audit for public posting (else posts are private/inbox drafts)",
-        "x": "New X account + developer app with write access; X_* keys",
-        "youtube": "New YouTube channel + Google OAuth client; YOUTUBE_* refresh token",
+        "facebook": "Brand Page + Meta app; META_PAGE_ID and a long-lived META_PAGE_ACCESS_TOKEN",
+        "instagram": "IG professional account linked to the Page; META_INSTAGRAM_ACCOUNT_ID (+ R2 media hosting)",
+        "threads": "Threads profile + Threads API use case; THREADS_ACCESS_TOKEN",
+        "tiktok": "Re-authorize with manage.py tiktok-auth; app audit for public posting (else private/inbox drafts)",
+        "x": "X account + developer app with write access; X_* keys",
+        "youtube": "YouTube channel + Google OAuth client; manage.py youtube-auth",
     }
+    composio_ig = bool(env.get("COMPOSIO_API_KEY") and (env.get("COMPOSIO_USER_ID") or env.get("COMPOSIO_INSTAGRAM_ACCOUNT")))
     for name in sorted(KNOWN_PLATFORMS):
         r = results.get(name) or {}
         on = name in enabled
         label = f"{name.capitalize()}{'' if on else ' (not enabled)'}"
+        if name == "instagram" and composio_ig:
+            out.append(_composio_instagram_check(env, online, label))
+            continue
         st = r.get("status", "unconfigured")
         if r.get("configured") and (r.get("valid") or not online):
             status = PASS if online else INFO
@@ -230,7 +247,7 @@ def account_checks(env: Dict[str, str], online: bool, root: Path) -> List[Check]
                 method = env.get("TIKTOK_PUBLISH_METHOD", "").lower()
                 status, detail = WARN, f"token set; method={method or 'auto'}. Unaudited apps post privately or as inbox drafts"
             if name in ("facebook", "instagram", "threads", "tiktok", "x", "youtube"):
-                detail += ". Must belong to the NEW brand account"
+                detail += ". Must be the brand account"
             out.append(Check("accounts", label, status, detail))
         elif r.get("configured"):
             out.append(Check("accounts", label, FAIL, f"token set but rejected ({st}): {str(r.get('note', ''))[:90]}", needs[name]))
@@ -238,6 +255,30 @@ def account_checks(env: Dict[str, str], online: bool, root: Path) -> List[Check]
             out.append(Check("accounts", label, FAIL if on else WARN, "not connected", needs[name]))
 
     return out
+
+
+def _composio_instagram_check(env: Dict[str, str], online: bool, label: str) -> Check:
+    if not online:
+        return Check("accounts", label, INFO, "connected through Composio; run --online to verify")
+    import os
+    keys = ("COMPOSIO_API_KEY", "COMPOSIO_USER_ID", "COMPOSIO_INSTAGRAM_ACCOUNT")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        for k in keys:
+            if env.get(k):
+                os.environ[k] = env[k]
+        from src import publisher_composio
+        snap = publisher_composio.fetch_account_snapshot()
+        return Check("accounts", label, PASS, f"@{snap.get('username')} via Composio, {snap.get('followers')} followers")
+    except Exception as exc:  # noqa: BLE001
+        return Check("accounts", label, FAIL, f"Composio connection failed: {str(exc)[:120]}",
+                     "Check COMPOSIO_API_KEY / COMPOSIO_USER_ID belong to the account holding the Instagram connection")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 # --------------------------------------------------------------------- growth
@@ -275,14 +316,14 @@ def prep_checks(env: Dict[str, str], online: bool, root: Path, r2_probe: bool = 
     """Everything that must exist before the first new account is connected."""
     out: List[Check] = []
     chan = env.get("TELEGRAM_CHANNEL_ID", "").strip()
-    if chan.lower() in ("@eraof_ai", "@eraof_ai20") or not chan:
-        out.append(Check("prep", "New Telegram channel", FAIL, f"TELEGRAM_CHANNEL_ID is {chan or 'unset'} (the retired channel)",
-                         "Create the new channel, add the bot as admin, set TELEGRAM_CHANNEL_ID"))
+    if not chan:
+        out.append(Check("prep", "Telegram channel", FAIL, "TELEGRAM_CHANNEL_ID is not set",
+                         "Set it to the brand channel (@Eraof_Ai)"))
     elif online:
         from src import telegram_setup as ts
         st = ts.channel_status(chan, env.get("TELEGRAM_BOT_TOKEN"))
         ok = st.get("ok") and st.get("bot_can_post")
-        out.append(Check("prep", "New Telegram channel", PASS if ok else FAIL,
+        out.append(Check("prep", "Telegram channel", PASS if ok else FAIL,
                          f"{st.get('channel_title') or chan}: bot can post" if ok else str(st.get("error") or "bot is not an admin with posting rights"),
                          "" if ok else "Add the bot as channel admin with 'Post messages'"))
         wh = ts.webhook_info(env.get("TELEGRAM_BOT_TOKEN"))
@@ -291,7 +332,7 @@ def prep_checks(env: Dict[str, str], online: bool, root: Path, r2_probe: bool = 
                          else f"webhook still set ({wh.get('url_host') or wh.get('error')})",
                          "" if wh.get("ok") and not wh.get("webhook_set") else "manage.py telegram-setup --delete-webhook"))
     else:
-        out.append(Check("prep", "New Telegram channel", INFO, f"{chan} set; run --online to check the bot can post"))
+        out.append(Check("prep", "Telegram channel", INFO, f"{chan} set; run --online to check the bot can post"))
 
     try:
         from src import dryrun

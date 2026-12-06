@@ -72,10 +72,17 @@ def editorial_config() -> Dict[str, Any]:
             pass
         return dict(DEFAULT_EDITORIAL)
     try:
-        cfg = json.loads(path.read_text())
-        return {**DEFAULT_EDITORIAL, **cfg}
+        cfg = {**DEFAULT_EDITORIAL, **json.loads(path.read_text())}
     except (OSError, ValueError):
-        return dict(DEFAULT_EDITORIAL)
+        cfg = dict(DEFAULT_EDITORIAL)
+    try:  # bounded format-mix changes made by the weekly strategist (delete the file to undo)
+        from src.evaluators.strategist import load_overrides
+        over = load_overrides().get("daily_targets")
+        if over:
+            cfg["daily_targets"] = {**(cfg.get("daily_targets") or {}), **over}
+    except Exception:  # noqa: BLE001 - overrides are optional
+        pass
+    return cfg
 
 
 # ---------------------------------------------------------------------------

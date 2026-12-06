@@ -67,6 +67,8 @@ def intervals() -> Dict[str, int]:
         "insights": max(300, _env_int("SCHEDULE_INSIGHTS_HOURS", 6) * 3600),
         "plan": max(900, _env_int("BRAIN_PLAN_HOURS", 6) * 3600),
         "review": max(3600, _env_int("REVIEW_INTERVAL_DAYS", 7) * 86400),
+        "evaluate": max(3600, _env_int("EVALUATE_INTERVAL_HOURS", 24) * 3600),
+        "strategy": max(86400, _env_int("STRATEGY_INTERVAL_DAYS", 7) * 86400),
     }
 
 
@@ -172,6 +174,14 @@ class SchedulerState:
 # Scheduler
 # ---------------------------------------------------------------------------
 
+def _snapshot_followers() -> Dict[str, Any]:
+    try:
+        from src import growth
+        return growth.snapshot_accounts()
+    except Exception as exc:  # noqa: BLE001 - growth tracking must never stop the insights job
+        return {"status": "error", "error": str(exc)[:200]}
+
+
 class Scheduler:
     def __init__(self, state: Optional[SchedulerState] = None):
         self.state = state or SchedulerState()
@@ -210,7 +220,9 @@ class Scheduler:
         finally:
             self.status["phase"] = "idle"
         res = res or {"status": "no_new_stories"}
-        if res.get("post_id"):
+        from src import ops
+        res["outcome"] = ops.cycle_outcome(res)
+        if res["outcome"] == "published":  # blocked or failed posts never use up a daily cap
             self.state.bump(fmt, now)
         self._record(fmt, res)
         res["_ops_recorded"] = True
@@ -251,13 +263,22 @@ class Scheduler:
 
         top = fresh[0]
         logger.info("[Scheduler] BREAKING fast lane -> %s: %s (score %.1f)", fmt, top["headline"], top["score"])
-        self.state.remember_breaking(top["url"])
         res = self._run_cycle(fmt, now, candidates=[top])
-        if res.get("post_id"):
+        outcome = res.get("outcome")
+        attempts = self.state.data.setdefault("breaking_attempts", {})
+        attempts[top["url"]] = int(attempts.get(top["url"], 0)) + 1
+        # Only a publish or a final gate block retires the story; a render/network failure may retry once.
+        if outcome in ("published", "blocked") or attempts[top["url"]] >= 2:
+            self.state.remember_breaking(top["url"])
+            attempts.pop(top["url"], None)
+        if len(attempts) > 50:
+            self.state.data["breaking_attempts"] = dict(list(attempts.items())[-50:])
+        if outcome == "published":
             self.state.mark("breaking_publish", now)
             # A breaking publish also satisfies that format's next regular slot.
             self.state.mark(fmt, now)
-        return {"status": "published" if res.get("post_id") else res.get("status"), "story": top["headline"], "result": res}
+        return {"status": "published" if outcome == "published" else res.get("status"),
+                "outcome": outcome, "story": top["headline"], "result": res, "_ops_recorded": True}
 
     def run_format(self, fmt: str, now: float) -> Dict[str, Any]:
         cap = self._cap_reached(fmt, now)
@@ -292,7 +313,8 @@ class Scheduler:
         from src import story_brief
 
         res = story_brief.run_daily_brief(now)
-        if res.get("post_id"):
+        from src import ops
+        if ops.cycle_outcome(res) == "published":
             self.state.data["story_brief_day"] = day
             self.state.bump("story", now)
         return res
@@ -313,6 +335,19 @@ class Scheduler:
         return kpi.weekly_review(send_telegram=_env_true("REVIEW_SEND_TELEGRAM"))
 
     @staticmethod
+    def run_evaluate() -> Dict[str, Any]:
+        from src.evaluators import run_daily
+        card = run_daily(notify=_env_true("EVALUATOR_SEND_TELEGRAM"))
+        return {"performance": (card.get("performance") or {}).get("grade"),
+                "health": (card.get("health") or {}).get("grade"), "report": card.get("report")}
+
+    @staticmethod
+    def run_strategy() -> Dict[str, Any]:
+        from src.evaluators import run_weekly
+        card = run_weekly(notify=_env_true("EVALUATOR_SEND_TELEGRAM"), apply=_env_true("STRATEGIST_APPLY"))
+        return {"decision": card.get("decision"), "report": card.get("report")}
+
+    @staticmethod
     def run_engage() -> Dict[str, Any]:
         from src import community_engine, telegram_reply_gate
 
@@ -326,6 +361,7 @@ class Scheduler:
 
         return {
             "insights": insights_collector.collect_recent_insights(),
+            "followers": _snapshot_followers(),
             "repair": repair_engine.run_repair_cycle(),
             "cloud_sync": r2_storage.sync_state_to_cloud(),
         }
@@ -386,6 +422,10 @@ class Scheduler:
             guarded("insights", self.run_insights)
         if due("review"):
             guarded("review", self.run_review)
+        if due("evaluate"):
+            guarded("evaluate", self.run_evaluate)
+        if due("strategy"):
+            guarded("strategy", self.run_strategy)
 
         try:
             from src import ops
@@ -393,6 +433,12 @@ class Scheduler:
                 outcome["heartbeat"] = ops.heartbeat(self.state.data["daily"].get(SchedulerState._day(now), {}), now)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[Scheduler] heartbeat failed: %s", exc)
+
+        try:
+            from src import live_status
+            live_status.publish(self.state.data, now)
+        except Exception as exc:  # noqa: BLE001 - the dashboard feed must never stop the agent
+            logger.warning("[Scheduler] live status failed: %s", exc)
 
         self.status["last_tick"] = now
         return outcome
@@ -402,7 +448,7 @@ class Scheduler:
         now = now if now is not None else time.time()
         iv = intervals()
         offsets = {"plan": 20, "radar": 30, "story": 60, "reel": 180, "post": 300, "engage": 120,
-                   "insights": 600, "review": 3600}
+                   "insights": 600, "review": 3600, "evaluate": 7200, "strategy": 86400}
         changed = False
         for job, off in offsets.items():
             if self.state.last(job) is None:

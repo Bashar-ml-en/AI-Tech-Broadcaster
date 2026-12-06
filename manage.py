@@ -481,6 +481,27 @@ def cmd_repair():
         print(f"     ↳ {c_cyan}Rationale:{c_reset} {r.get('rationale')} (Confidence: {r.get('confidence')})\n")
 
 
+def cmd_evaluate(weekly: bool = False, notify: bool = False, apply: bool = False) -> int:
+    """Run the evaluator sub-agents now and print where the scorecard was saved."""
+    from src.evaluators import run_daily, run_weekly
+    card = run_weekly(notify=notify, apply=apply) if weekly else run_daily(notify=notify)
+    if card.get("error"):
+        print(f"Evaluation failed: {card['error']}")
+        return 1
+    print(Path(card["report"]).read_text())
+    print(f"Saved: {card['report']}")
+    return 0
+
+
+def cmd_growth(snapshot: bool = False) -> int:
+    """Show the 90-day plan: followers and 30-day views vs today's target per platform."""
+    from src import growth
+    if snapshot:
+        print(growth.snapshot_accounts())
+    print("\n".join(growth.summary_lines(growth.pace())))
+    return 0
+
+
 def cmd_pause(reason: str) -> int:
     from src import ops
     ops.pause(reason or "paused by hand", by="manual")
@@ -518,6 +539,18 @@ def cmd_brand_kit() -> int:
     return 1 if problems else 0
 
 
+def cmd_ig_assets() -> int:
+    """Render the Instagram 'Start here' carousel and highlight covers (files only; posts nothing)."""
+    from src import ig_assets
+    out = ig_assets.build_all()
+    for p in out["start_here"]["slides"]:
+        print(f"  start_here  {p}")
+    print(f"  alt texts   {out['start_here']['manifest']}")
+    for k, p in out["highlights"].items():
+        print(f"  highlight   {k:10} {p}")
+    return 0
+
+
 def cmd_dryrun(fmt: str = "all", url: Optional[str] = None) -> int:
     """Run the real content cycle on one official story; publish nothing; write a review page."""
     from src import dryrun
@@ -529,6 +562,27 @@ def cmd_dryrun(fmt: str = "all", url: Optional[str] = None) -> int:
         print(f"  error: {summary['error']}")
     print(f"Review page: {summary.get('index') or summary.get('run_dir')}")
     return 0 if summary.get("ok") else 1
+
+
+def cmd_llm_check() -> int:
+    """One tiny call per model in the writer and judge pools: which ones answer on this key today."""
+    from src import llm_client
+    models = llm_client._dedup(llm_client.models_for("script") + llm_client.models_for("reality_judge"))
+    print(f"Checking {len(models)} models with one small call each (counts in the daily AI budget)...")
+    ok = 0
+    for m in models:
+        if llm_client.model_blocked_until(m):
+            print(f"  {m:28s} skipped: already marked out for today")
+            continue
+        try:
+            llm_client.generate_json('Return {"ok": true}', model=m, max_attempts=1, timeout=60.0,
+                                     purpose="llm_check", required_keys=("ok",))
+            ok += 1
+            print(f"  {m:28s} OK")
+        except llm_client.LLMError as exc:
+            print(f"  {m:28s} {str(exc)[:90]}")
+    print(f"{ok}/{len(models)} models answered.")
+    return 0 if ok else 1
 
 
 def cmd_telegram_setup(delete_webhook: bool = False, whoami: bool = False) -> int:
@@ -612,6 +666,8 @@ def cmd_tiktok_auth(
         print("Follow the 3-step browser re-authorization below:\n")
 
     if code:
+        import urllib.parse
+        code = urllib.parse.unquote(code.strip())  # codes copied from the address bar may be URL-encoded
         print("🔄 Exchanging authorization code for access and refresh tokens...")
         res = exchange_tiktok_code(code, target_redirect)
         if res.get("status") == "success":
@@ -1053,6 +1109,12 @@ def build_parser() -> argparse.ArgumentParser:
     cont_parser = subparsers.add_parser("run-continuous", help="Run continuous autonomous background loop")
     cont_parser.add_argument("--interval", type=int, default=1, help="Interval in hours (default: 1)")
     subparsers.add_parser("telegram-id", help="Auto-detect Telegram Chat ID from incoming message")
+    ev_parser = subparsers.add_parser("evaluate", help="Run the evaluator sub-agents (daily scorecard or weekly strategy)")
+    ev_parser.add_argument("--weekly", action="store_true", help="Run the strategist instead of the daily scorecard")
+    ev_parser.add_argument("--notify", action="store_true", help="Send the summary to the admin's private Telegram chat")
+    ev_parser.add_argument("--apply", action="store_true", help="Let the strategist apply its bounded format-mix change")
+    gr_parser = subparsers.add_parser("growth", help="Followers and views vs the 90-day targets")
+    gr_parser.add_argument("--snapshot", action="store_true", help="Read today's follower counts first (read-only)")
     pause_parser = subparsers.add_parser("pause", help="Stop all planning and publishing (data jobs keep running)")
     pause_parser.add_argument("reason", nargs="?", default="")
     subparsers.add_parser("resume", help="Resume publishing after a pause")
@@ -1060,9 +1122,11 @@ def build_parser() -> argparse.ArgumentParser:
     dig_parser.add_argument("--include-simulated", action="store_true", help="Preview with simulated posts")
     dig_parser.add_argument("--notify", action="store_true", help="Tell the admin's private Telegram chat")
     subparsers.add_parser("brand-kit", help="Build profile images, banners and bios for the new accounts")
+    subparsers.add_parser("ig-assets", help="Render the Instagram 'Start here' carousel and highlight covers (no posting)")
     dry_parser = subparsers.add_parser("dryrun", help="Run one real story end-to-end in simulate mode and build a review page")
     dry_parser.add_argument("--format", choices=["reel", "post", "story", "all"], default="all")
     dry_parser.add_argument("--url", help="Official article URL from `manage.py sources` (default: top fresh story)")
+    subparsers.add_parser("llm-check", help="One small call per AI model in the pools (shows which answer today)")
     tgs_parser = subparsers.add_parser("telegram-setup", help="Check brand channel, bot rights and webhook (never posts)")
     tgs_parser.add_argument("--delete-webhook", action="store_true", help="Remove the Vercel webhook so local polling works")
     tgs_parser.add_argument("--whoami", action="store_true", help="Show your numeric id after you send /start to the bot")
@@ -1159,6 +1223,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         cmd_studio(args.port)
     elif args.command == "telegram-id":
         cmd_telegram_detect()
+    elif args.command == "evaluate":
+        return cmd_evaluate(args.weekly, args.notify, args.apply)
+    elif args.command == "growth":
+        return cmd_growth(args.snapshot)
     elif args.command == "pause":
         return cmd_pause(args.reason)
     elif args.command == "resume":
@@ -1167,8 +1235,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_digest(args.include_simulated, args.notify)
     elif args.command == "brand-kit":
         return cmd_brand_kit()
+    elif args.command == "ig-assets":
+        return cmd_ig_assets()
     elif args.command == "dryrun":
         return cmd_dryrun(args.format, args.url)
+    elif args.command == "llm-check":
+        return cmd_llm_check()
     elif args.command == "telegram-setup":
         return cmd_telegram_setup(delete_webhook=args.delete_webhook, whoami=args.whoami)
     else:

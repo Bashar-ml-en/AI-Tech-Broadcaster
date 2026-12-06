@@ -187,11 +187,53 @@ def _split_text_for_tts(text: str, max_chars: int = 175) -> List[str]:
     return chunks
 
 
+def _probe_duration(audio_path: Path) -> Optional[float]:
+    """Audio length in seconds from ffmpeg's header read, or None (no 12 s default)."""
+    try:
+        result = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-i", str(audio_path)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+        m = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", result.stderr)
+        if m:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    except Exception:
+        pass
+    return None
+
+
+def _audio_bytes(data) -> bytes:
+    """Gemini TTS returns audio as raw bytes or as base64 text, depending on the SDK version."""
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    import base64
+    return base64.b64decode(str(data))
+
+
+def _pcm_rate(mime: str) -> str:
+    import re as _re
+    m = _re.search(r"rate=(\d+)", mime or "")
+    return m.group(1) if m else "24000"
+
+
+def _scale_word_timings(words: List[Dict[str, Any]], raw_seconds: Optional[float],
+                        final_seconds: Optional[float], expected: float) -> List[Dict[str, Any]]:
+    """Map Edge-TTS word times onto the final audio. The DSP is a uniform time stretch, so
+    one factor applies: the measured duration ratio, unless it disagrees with the factor the
+    filter chain implies (then the implied factor wins)."""
+    factor = expected
+    if raw_seconds and final_seconds and raw_seconds > 0:
+        measured = final_seconds / raw_seconds
+        if expected <= 0 or abs(measured - expected) / expected <= 0.05:
+            factor = measured
+    return [{"text": w["text"], "startMs": int(round(w["startMs"] * factor)),
+             "endMs": int(round(w["endMs"] * factor))} for w in words if str(w.get("text", "")).strip()]
+
+
 async def synthesize_audio(
     narration_text: str,
     output_path: Path,
     voice: str = "en-IN-PrabhatNeural",
-    persona: Optional[Dict[str, Any]] = None
+    persona: Optional[Dict[str, Any]] = None,
+    word_timings: Optional[List[Dict[str, Any]]] = None,
 ):
     """
     Synthesize brand-narrator voiceover with a 3-tier vocal persona engine:
@@ -199,6 +241,10 @@ async def synthesize_audio(
     Tier 2: Microsoft Edge-TTS Neural Voice (`en-IN-PrabhatNeural`, `en-GB-RyanNeural`, `en-US-RogerNeural`, etc.)
     Tier 3: Multi-Accent Google Neural Speech (`en-IN`, `en-GB`, `en-US`, `en-ZA`, `en-SG`)
             + FFmpeg Executive Vocal Formant, Pitch & Broadcast EQ Sculpting (Zero Robotic Fallback)
+
+    word_timings: pass an empty list to receive per-word times when the Edge-TTS tier
+    speaks: [{"text", "startMs", "endMs"}] on the FINAL audio's clock (the pitch/tempo
+    DSP stretch is applied). Left empty for tiers without word timings (Gemini, Google).
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -226,9 +272,14 @@ async def synthesize_audio(
                 )
                 if hasattr(interaction, "output_audio") and interaction.output_audio:
                     raw_wav = output_path.with_suffix(".wav")
-                    raw_wav.write_bytes(interaction.output_audio.data)
+                    audio = interaction.output_audio
+                    raw_wav.write_bytes(_audio_bytes(audio.data))
+                    mime = str(getattr(audio, "mime_type", "") or "").lower()
+                    # Raw PCM (audio/L16 or audio/pcm) has no header, so ffmpeg must be told its format.
+                    in_fmt = (["-f", "s16le", "-ar", _pcm_rate(mime), "-ac", "1"]
+                              if ("l16" in mime or "pcm" in mime) else [])
                     subprocess.run(
-                        [ffmpeg_exe, "-y", "-i", str(raw_wav), "-c:a", "libmp3lame", "-b:a", "192k", str(output_path)],
+                        [ffmpeg_exe, "-y", *in_fmt, "-i", str(raw_wav), "-c:a", "libmp3lame", "-b:a", "192k", str(output_path)],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         check=False,
@@ -244,14 +295,28 @@ async def synthesize_audio(
 
     # Tier 3: Edge-TTS Neural Voiceover
     raw_tts_path = output_path.with_name(f"raw_tts_{output_path.stem}.mp3")
+    raw_words: List[Dict[str, Any]] = []
     try:
-        communicate = edge_tts.Communicate(narration_text, edge_voice, rate="+4%")
-        await communicate.save(str(raw_tts_path))
+        if word_timings is None:
+            communicate = edge_tts.Communicate(narration_text, edge_voice, rate="+4%")
+            await communicate.save(str(raw_tts_path))
+        else:
+            communicate = edge_tts.Communicate(narration_text, edge_voice, rate="+4%", boundary="WordBoundary")
+            with open(raw_tts_path, "wb") as raw_fh:
+                async for chunk in communicate.stream():
+                    if chunk.get("type") == "audio":
+                        raw_fh.write(chunk["data"])
+                    elif chunk.get("type") == "WordBoundary":
+                        start = chunk["offset"] / 10_000.0  # 100 ns ticks -> ms
+                        raw_words.append({"text": chunk.get("text", ""), "startMs": start,
+                                          "endMs": start + chunk.get("duration", 0) / 10_000.0})
     except Exception as edge_err:
+        raw_words = []
         print(f"[NarratorVoice] Edge-TTS unavailable ({edge_err}); engaging Multi-Accent Neural TTS + Formant DSP...")
 
     # Tier 3: Multi-Accent Google Neural Speech + FFmpeg Executive Vocal Formant/Pitch/EQ Sculpting
     if not raw_tts_path.exists() or raw_tts_path.stat().st_size < 1500:
+        raw_words = []  # Google tier: no word timings
         try:
             chunks = _split_text_for_tts(narration_text, max_chars=175)
             audio_segments: List[bytes] = []
@@ -273,6 +338,7 @@ async def synthesize_audio(
         try:
             # Compensate tempo when shifting sample-rate pitch so speech speed matches the narrator's cadence
             effective_tempo = max(0.85, min(1.30, tempo / pitch_factor))
+            raw_seconds = _probe_duration(raw_tts_path) if raw_words else None
             af_chain = (
                 f"asetrate=24000*{pitch_factor:.3f},"
                 f"aresample=44100,"
@@ -297,16 +363,24 @@ async def synthesize_audio(
                 timeout=30,
                 check=False,
             )
+            stretched = True
             if not output_path.exists() or output_path.stat().st_size < 1000:
                 raw_tts_path.replace(output_path)
+                stretched = False
             elif raw_tts_path.exists():
                 raw_tts_path.unlink()
             if output_path.exists() and output_path.stat().st_size > 1000:
+                if raw_words and word_timings is not None:
+                    expected = 1.0 / (pitch_factor * effective_tempo) if stretched else 1.0
+                    word_timings.extend(_scale_word_timings(raw_words, raw_seconds,
+                                                            _probe_duration(output_path), expected))
                 return
         except Exception as dsp_err:
             print(f"[NarratorVoice] Vocal DSP warning: {dsp_err}")
             if raw_tts_path.exists():
                 raw_tts_path.replace(output_path)
+                if raw_words and word_timings is not None:
+                    word_timings.extend(_scale_word_timings(raw_words, None, None, 1.0))
                 return
 
     # Final Emergency Fallback: Synthesized Harmonic Audio Bed
