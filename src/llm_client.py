@@ -312,6 +312,22 @@ def generate_json(
     raise LLMError(f"no model in the {role_for(purpose)} pool could answer ({purpose}): " + "; ".join(skipped))
 
 
+def _prompt_text(base: Dict[str, Any]) -> str:
+    try:
+        sys_txt = ((base.get("systemInstruction") or {}).get("parts") or [{}])[0].get("text", "")
+        return sys_txt + "\n" + base["contents"][0]["parts"][0]["text"]
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+def _trace_call(**kw: Any) -> None:
+    try:
+        from src import trace_store
+        trace_store.record_llm_call(**kw)
+    except Exception:  # noqa: BLE001 - tracing never breaks a call
+        pass
+
+
 class _SkipModel(Exception):
     """This model can't serve today (daily quota used up, or the id no longer exists)."""
 
@@ -325,6 +341,13 @@ def _call_model(used_model, base, key, make_client, max_attempts, required_keys,
     while attempt < max_attempts:
         attempt += 1
         _take_budget(purpose)  # every HTTP attempt counts, retries included
+        t0 = time.time()
+        text = ""
+
+        def _trace(status: str, error: str = "") -> None:
+            _trace_call(purpose=purpose, model=used_model, attempt=attempt, status=status,
+                        latency_ms=int((time.time() - t0) * 1000), prompt=_prompt_text(base),
+                        response=text, error=error)
         try:
             with make_client() as client:
                 # Key goes in a header, never in the URL (keeps it out of logs).
@@ -333,15 +356,24 @@ def _call_model(used_model, base, key, make_client, max_attempts, required_keys,
                 try:
                     text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
                 except (KeyError, IndexError, ValueError) as exc:
+                    _trace("bad_output", "unexpected response shape")
                     raise LLMError(f"Unexpected LLM response shape ({purpose})") from exc
-                data = _parse_json(text)
+                try:
+                    data = _parse_json(text)
+                except Exception as exc:
+                    _trace("bad_output", f"{type(exc).__name__}: {exc}")
+                    raise
                 missing = [k for k in required_keys if not str(data.get(k, "")).strip()]
                 if missing:
+                    _trace("bad_output", f"missing keys {missing}")
                     raise LLMError(f"LLM output missing keys {missing} ({purpose})")
+                _trace("ok")
                 return data
             if _record_daily_quota(res, used_model):
+                _trace("quota", "daily quota used up")
                 raise _SkipModel("daily quota used up")
             if res.status_code == 404:
+                _trace("not_found")
                 _block_model(used_model, 86400.0, "not_found")
                 raise _SkipModel("not found (model id retired?)")
             if (res.status_code == 400 and not dropped_thinking
@@ -351,12 +383,14 @@ def _call_model(used_model, base, key, make_client, max_attempts, required_keys,
                 attempt -= 1  # the same attempt again, without the thinking setting
                 continue
             last_err = f"HTTP {res.status_code}"
+            _trace(f"http_{res.status_code}", res.text[:200])
             if res.status_code not in RETRY_STATUS:
                 break  # 400/401/403: retrying won't help
         except (LLMError, _SkipModel):
             raise
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             last_err = f"{type(exc).__name__}"
+            _trace("transport", last_err)
         if attempt < max_attempts:
             delay = min(20.0, (2 ** (attempt - 1)) * 1.5) + random.uniform(0, 0.5)
             logger.warning("[LLM] %s attempt %d/%d on %s failed (%s); retrying in %.1fs",

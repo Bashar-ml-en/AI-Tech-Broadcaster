@@ -1430,7 +1430,7 @@ def update_publish_outcome(post_id: int, dispatch_result: Dict[str, Any]) -> Non
 # ---------------------------------------------------------------------------
 
 CYCLE_LOCK_PATH = root_dir / "storage" / ".cycle.lock"
-HARD_GATE_CHECKS = frozenset({"banned_content", "duplicate_guard", "media_validation",
+HARD_GATE_CHECKS = frozenset({"attribution", "banned_content", "duplicate_guard", "media_validation",
                               "numeric_grounding", "reality_judge", "source_tier"})
 
 
@@ -1462,6 +1462,8 @@ def _evaluate_and_dispatch_asset(
     # 1. Automated Pre-publish Quality Gate Evaluation
     gate_mode = os.getenv("QUALITY_GATE_MODE", "auto").strip().lower()
     gate_res = evaluate_quality_gate(post_record, source_text=source_text, media=media_refs)
+    from src import trace_store
+    trace_store.record_gate(post_id, format_type, gate_res.get("checks") or [])
     if gate_res["decision"] == "block":
         reason = gate_res.get("reason") or "Quality gate check failed"
         # Hard invariants: never publish scams, duplicates, broken media, unofficial sources,

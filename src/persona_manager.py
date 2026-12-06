@@ -12,6 +12,7 @@ carousel and audio engines keep working, but what it returns is a *lab theme*
 voice: the "Era of AI Desk".
 """
 
+import json
 import re
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -78,16 +79,16 @@ def _theme(
 PERSONA_REGISTRY: Dict[str, Dict[str, Any]] = {
     "google": _theme("google", "Google",
                      ["google", "gemini", "alphabet", "tpu", "vertex ai", "android", "notebooklm",
-                      "google cloud", "gemma", "veo", "imagen", "antigravity", "workspace"],
+                      "google cloud", "gemma", "veo", "imagen", "antigravity"],
                      "google_stage.jpg", (66, 133, 244), (234, 67, 53), (52, 168, 83), (232, 240, 254)),
     "deepmind": _theme("deepmind", "Google DeepMind",
                        ["deepmind", "alphafold", "alphageometry", "alphagenome", "alphaproof", "alphadev"],
                        "google_stage.jpg", (99, 102, 241), (14, 165, 233), (129, 140, 248), (238, 242, 255)),
     "openai": _theme("openai", "OpenAI",
-                     ["openai", "gpt", "chatgpt", "sora", "codex", "operator", "devday", "o1", "o3", "o4"],
+                     ["openai", "gpt", "chatgpt", "sora", "codex", "devday", "o1", "o3", "o4"],
                      "openai_stage.jpg", (16, 163, 127), (99, 102, 241), (45, 212, 191), (236, 253, 245)),
     "nvidia": _theme("nvidia", "NVIDIA",
-                     ["nvidia", "cuda", "blackwell", "rubin", "nemotron", "gpu", "dgx"],
+                     ["nvidia", "cuda", "blackwell", "rubin", "nemotron", "dgx"],
                      "nvidia_stage.jpg", (118, 185, 0), (34, 197, 94), (163, 230, 53), (240, 253, 244)),
     "anthropic": _theme("anthropic", "Anthropic",
                         ["anthropic", "claude", "sonnet", "opus", "haiku", "claude code"],
@@ -102,7 +103,7 @@ PERSONA_REGISTRY: Dict[str, Dict[str, Any]] = {
                   ["xai", "grok", "colossus"],
                   "xai_stage.jpg", (226, 232, 240), (148, 163, 184), (203, 213, 225), (241, 245, 249)),
     "microsoft": _theme("microsoft", "Microsoft",
-                        ["microsoft", "copilot", "azure", "github", "phi-4", "phi-5", "windows"],
+                        ["microsoft", "copilot", "azure", "phi-4", "phi-5"],
                         "microsoft_stage.jpg", (0, 120, 212), (16, 124, 16), (80, 230, 255), (239, 246, 255)),
     "default": _theme("default", "AI Labs", [], "google_stage.jpg",
                       (99, 102, 241), (14, 165, 233), (129, 140, 248), (238, 242, 255)),
@@ -126,19 +127,71 @@ SHARED_THEME_LABS = {
 
 
 def _has_word(haystack: str, kw: str) -> bool:
-    return bool(re.search(r"\b" + re.escape(kw.lower()) + r"\b", haystack))
+    # A version number may follow straight on ("qwen3", "llama4"); other letters may not ("metal").
+    return bool(re.search(r"\b" + re.escape(kw.lower()) + r"(?![a-z])", haystack))
 
 
-def _finalize(theme: Dict[str, Any]) -> Dict[str, Any]:
+def _finalize(theme: Dict[str, Any], lab: Optional[str] = None) -> Dict[str, Any]:
     res = dict(theme)
     res["voice_profile"] = dict(theme["voice_profile"])
+    if lab:
+        res["lab"] = lab
+        res["title"] = f"{NARRATOR_ROLE} • {lab}"
     res["company"] = res["lab"]
     res["quote"] = ""
     return res
 
 
+LAB_DOMAINS_PATH = Path(__file__).resolve().parent.parent / "config" / "lab_domains.json"
+_LAB_DOMAINS: Optional[Dict[str, Dict[str, str]]] = None
+_URL_HOST = re.compile(r"https?://([a-z0-9.-]+)", re.I)
+
+
+def lab_domains() -> Dict[str, Dict[str, str]]:
+    global _LAB_DOMAINS
+    if _LAB_DOMAINS is None:
+        try:
+            raw = json.loads(LAB_DOMAINS_PATH.read_text())
+            _LAB_DOMAINS = {k.lower(): v for k, v in raw.items() if not k.startswith("_") and isinstance(v, dict)}
+        except (OSError, ValueError):
+            _LAB_DOMAINS = {}
+    return _LAB_DOMAINS
+
+
+def lab_for_host(host: str) -> Optional[Dict[str, str]]:
+    """The lab an official source domain belongs to (host or any parent domain), else None."""
+    host = (host or "").lower().strip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    table = lab_domains()
+    parts = host.split(".")
+    for i in range(len(parts) - 1):
+        hit = table.get(".".join(parts[i:]))
+        if hit:
+            return hit
+    return None
+
+
+def lab_for_url(*texts: str) -> Optional[Dict[str, str]]:
+    """The lab of the first official-lab URL found in the given texts (source URL first)."""
+    for t in texts:
+        for host in _URL_HOST.findall(t or ""):
+            hit = lab_for_host(host)
+            if hit:
+                return hit
+    return None
+
+
 def detect_persona(text: str, context: str = "") -> Dict[str, Any]:
-    """Return the lab theme for a story (headline first, then context). Never a person."""
+    """Return the lab theme for a story. Never a person.
+
+    An official lab source URL decides first (a mistral.ai post is Mistral AI, whatever words it
+    uses); otherwise keywords in the headline, then in the context, pick the theme.
+    """
+    by_domain = lab_for_url(context, text)
+    if by_domain:
+        return _finalize(PERSONA_REGISTRY.get(by_domain.get("theme"), PERSONA_REGISTRY["default"]),
+                         by_domain.get("lab"))
     primary = (text or "").lower()
     secondary = (context or "").lower()
     order = ["deepmind", "anthropic", "openai", "nvidia", "meta", "deepseek", "xai", "microsoft", "google"]
@@ -148,11 +201,10 @@ def detect_persona(text: str, context: str = "") -> Dict[str, Any]:
         for tid in order:
             hit = next((kw for kw in PERSONA_REGISTRY[tid]["keywords"] if _has_word(haystack, kw)), None)
             if hit:
-                res = _finalize(PERSONA_REGISTRY[tid])
                 if tid == "deepseek" and hit != "deepseek":
                     # The open-weights theme is shared: credit the lab that actually matched.
-                    res["lab"] = res["company"] = SHARED_THEME_LABS.get(hit, PERSONA_REGISTRY["default"]["lab"])
-                return res
+                    return _finalize(PERSONA_REGISTRY[tid], SHARED_THEME_LABS.get(hit, PERSONA_REGISTRY["default"]["lab"]))
+                return _finalize(PERSONA_REGISTRY[tid])
     return _finalize(PERSONA_REGISTRY["default"])
 
 

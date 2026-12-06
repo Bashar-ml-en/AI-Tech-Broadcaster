@@ -1,0 +1,44 @@
+{
+  "_about": "Frozen real mistakes. Each must stay caught by the named gate check. Add one for every production incident: copy the bad output exactly as it went out.",
+  "gate_cases": [
+    {
+      "id": "2026-12-06-mistral-credited-deepseek",
+      "incident": "Post 10719: a mistral.ai story was captioned 'Source: DeepSeek' with #DeepSeek (shared open-weights theme).",
+      "check": "attribution",
+      "record": {
+        "source_url": "https://mistral.ai/news/vibe",
+        "captions_json": {"instagram": "Mistral AI released Vibe, a coding agent for large repositories.\n\nSource: DeepSeek (mistral.ai)\nAI-generated video.\n\n#DeepSeek #AITools #Developers"}
+      },
+      "expect_pass": false
+    },
+    {
+      "id": "2026-12-06-mistral-credited-correctly",
+      "incident": "The corrected caption for post 10719 must pass.",
+      "check": "attribution",
+      "record": {
+        "source_url": "https://mistral.ai/news/vibe",
+        "captions_json": {"instagram": "Mistral AI released Vibe, a coding agent for large repositories.\n\nSource: Mistral AI (mistral.ai)\nAI-generated video.\n\n#MistralAI #AITools #Developers"}
+      },
+      "expect_pass": true
+    },
+    {
+      "id": "2026-11-26-test-item-leaked-to-channel",
+      "incident": "Test runs posted 'Test Item' junk with example.com sources to the public Telegram channel (posts 3508-3532).",
+      "check": "source_tier",
+      "record": {"source_url": "https://example.com/test-item"},
+      "expect_pass": false
+    },
+    {
+      "id": "numbers-not-in-source",
+      "incident": "A script inflated a benchmark (97% and 3x) that the source states as 72% and 2x.",
+      "check": "numeric_grounding",
+      "record": {"headline": "Model hits 97% on SWE-bench", "hook_narration": "", "body_narration": "It runs 3x faster.", "call_to_action": ""},
+      "source_text": "The model scores 72% on SWE-bench and is 2x faster.",
+      "expect_pass": false
+    }
+  ],
+  "code_regressions": [
+    {"id": "2026-12-06-telegram-leak", "incident": "Reel 10719 was posted to the public Telegram channel although ENABLED_PLATFORMS=instagram.", "test": "tests/test_publish_mode_default.py::test_pipeline_skips_telegram_channel_when_not_enabled"},
+    {"id": "2026-12-06-video-file-dict", "incident": "Instagram rejected reel 10719: Composio needs a public video_url, not a local path string.", "test": "tests/test_publisher_composio.py::test_reel_uses_public_url_when_hosted"}
+  ]
+}

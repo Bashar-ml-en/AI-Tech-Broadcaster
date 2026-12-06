@@ -309,3 +309,15 @@ def test_audience_timezone_unset_keeps_global_baseline(monkeypatch):
     assert co.baseline_matrix("instagram", "reel") is co.BASELINE_MATRICES[("instagram", "reel")]
     monkeypatch.setenv("AUDIENCE_UTC_OFFSET_HOURS", "banana")
     assert co.audience_utc_offset() is None
+
+
+def test_story_brief_hour_follows_the_audience(monkeypatch):
+    from src.scheduler import story_brief_earliest_hour_utc as h
+    monkeypatch.delenv("STORY_BRIEF_EARLIEST_HOUR_UTC", raising=False)
+    assert h() == 15                                   # no audience set: old default
+    monkeypatch.setenv("AUDIENCE_UTC_OFFSET_HOURS", "8")
+    assert h() == 11                                   # 19:00 in Malaysia
+    monkeypatch.setenv("STORY_BRIEF_LOCAL_HOUR", "12")
+    assert h() == 4                                    # lunch in Malaysia
+    monkeypatch.setenv("STORY_BRIEF_EARLIEST_HOUR_UTC", "9")
+    assert h() == 9                                    # explicit setting wins

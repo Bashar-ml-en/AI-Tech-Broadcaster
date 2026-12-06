@@ -226,7 +226,8 @@ def _render_multi_scene_reel(
         try:
             from src import freevideo_client
             if not broll_ready and freevideo_client.is_configured():
-                broll_prompt = f"{headline}. Visual focus: {', '.join(keywords)} in {style} studio lighting"
+                from src.broll_brief import build_broll_brief
+                broll_prompt = build_broll_brief(keywords, style, seconds=6)
                 logger.info("Attempting optional FreeVideo Scene-2 B-roll generation...")
                 if freevideo_client.generate_freevideo_clip(
                     broll_prompt,
@@ -245,8 +246,8 @@ def _render_multi_scene_reel(
 
         if not broll_ready:
             from src.stock_video_client import get_broll_with_source
-            ai_prompt = (f"Abstract cinematic visual about {', '.join(keywords[:3]) or 'artificial intelligence'}, "
-                         f"no text, no logos, no people, dark tech studio, {style} lighting, vertical 9:16")
+            from src.broll_brief import build_broll_brief
+            ai_prompt = build_broll_brief(keywords, style, seconds=6)
             _, broll_source = get_broll_with_source(theme=style, keywords=keywords, output_path=broll_clip_path,
                                                     duration=6.0, ai_prompt=ai_prompt)
             logger.info("Scene-2 B-roll source: %s", broll_source)

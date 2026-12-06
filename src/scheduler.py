@@ -115,6 +115,21 @@ def chrono_gate_allows(format_type: str, now_ts: float, last_ts: Optional[float]
 # Persistent state
 # ---------------------------------------------------------------------------
 
+def story_brief_earliest_hour_utc() -> int:
+    """UTC hour after which the daily story brief may post.
+
+    STORY_BRIEF_EARLIEST_HOUR_UTC wins when set. Otherwise, with AUDIENCE_UTC_OFFSET_HOURS set, it is
+    the audience's local STORY_BRIEF_LOCAL_HOUR (default 19:00, the evening peak) in UTC; else 15 UTC.
+    """
+    if os.getenv("STORY_BRIEF_EARLIEST_HOUR_UTC", "").strip():
+        return _env_int("STORY_BRIEF_EARLIEST_HOUR_UTC", 15)
+    from src.chrono_optimizer import audience_utc_offset
+    offset = audience_utc_offset()
+    if offset is None:
+        return 15
+    return (_env_int("STORY_BRIEF_LOCAL_HOUR", 19) - offset) % 24
+
+
 class SchedulerState:
     def __init__(self, path: Optional[Path] = None):
         self.path = Path(path or STATE_PATH)
@@ -307,7 +322,7 @@ class Scheduler:
         day = SchedulerState._day(now)
         if self.state.data.get("story_brief_day") == day:
             return {"status": "done_today"}
-        earliest = _env_int("STORY_BRIEF_EARLIEST_HOUR_UTC", 15)
+        earliest = story_brief_earliest_hour_utc()
         if datetime.fromtimestamp(now, tz=timezone.utc).hour < earliest:
             return {"status": "waiting", "reason": f"brief posts after {earliest}:00 UTC"}
         from src import story_brief
@@ -336,7 +351,9 @@ class Scheduler:
 
     @staticmethod
     def run_evaluate() -> Dict[str, Any]:
+        from src import trace_store
         from src.evaluators import run_daily
+        trace_store.prune()
         card = run_daily(notify=_env_true("EVALUATOR_SEND_TELEGRAM"))
         return {"performance": (card.get("performance") or {}).get("grade"),
                 "health": (card.get("health") or {}).get("grade"), "report": card.get("report")}

@@ -1285,7 +1285,7 @@ def generate_story_slides(
     hook = directive.get("hook_narration") or ""
     body = directive.get("body_narration") or ""
     cta = directive.get("call_to_action") or "Will you try this? [A] Yes [B] Not yet"
-    persona = detect_persona(title, body)  # lab theme only, never a person
+    persona = detect_persona(title, f"{directive.get('source_url') or ''} {body}")  # lab theme only, never a person
     points = _grounded_points(directive)
 
     def draw_story_header(d: ImageDraw.ImageDraw, img: Image.Image, slide_idx: int, main_title: str, subtitle: str):
@@ -1309,6 +1309,9 @@ def generate_story_slides(
             width=2,
         )
         d.text((width - 175, STORY_SAFE_Y_MIN + 16), f"STORY {slide_idx}/3", fill=accent, font=get_font(18, bold=True))
+        if ai_story_backdrop is not None:
+            # Disclosure: the backdrop is a photoreal AI image, and story frames are seen one at a time.
+            d.text((text_x, STORY_SAFE_Y_MIN + 62), "AI-generated image", fill=header_sub_fg, font=get_font(16))
 
     def draw_story_tap_indicator(d: ImageDraw.ImageDraw, label: str):
         """Tap guidance pill anchored strictly inside vertical safe zone (y <= 1580)."""

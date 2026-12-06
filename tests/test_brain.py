@@ -150,3 +150,29 @@ def test_scheduler_skips_format_when_plan_has_nothing(monkeypatch, tmp_path):
                         lambda **k: pytest.fail("must not run a filler cycle"))
     s = scheduler.Scheduler(scheduler.SchedulerState(tmp_path / "s.json"))
     assert s.run_format("story", time.time())["status"] == "editor_skipped"
+
+
+def test_failed_slot_is_retried_once_after_a_network_drop():
+    """2026-12-06: the 'Ash' reel slot failed on a ConnectError at 21:04 and was never retried."""
+    import time as _t
+    from src import brain
+    brain.save_plan({"expires_at": _t.time() + 3600, "slots": [
+        {"format": "reel", "status": "running", "story": {"url": "https://x.test/a", "headline": "Ash"}}]})
+    net = {"status": "llm_failed", "reason": "LLM call failed for scriptwriter:reel on m: ConnectError"}
+    brain.complete_slot(0, net)
+    slot = brain.load_plan()["slots"][0]
+    assert slot["status"] == "pending" and slot["retries"] == 1
+    slot_running = brain.load_plan()
+    slot_running["slots"][0]["status"] = "running"
+    brain.save_plan(slot_running)
+    brain.complete_slot(0, net)  # second failure: give up
+    assert brain.load_plan()["slots"][0]["status"] == "failed:llm_failed"
+
+
+def test_gate_block_is_not_retried():
+    import time as _t
+    from src import brain
+    brain.save_plan({"expires_at": _t.time() + 3600, "slots": [
+        {"format": "reel", "status": "running", "story": {"url": "https://x.test/b", "headline": "B"}}]})
+    brain.complete_slot(0, {"status": "blocked", "reason": "[reality_judge] 6/10"})
+    assert brain.load_plan()["slots"][0]["status"] == "failed:blocked"

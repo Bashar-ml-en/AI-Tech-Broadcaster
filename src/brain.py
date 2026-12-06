@@ -381,7 +381,24 @@ def complete_slot(index: int, result: Dict[str, Any]) -> None:
     slot = plan["slots"][index]
     slot["post_id"] = result.get("post_id")
     slot["status"] = "done" if result.get("post_id") else f"failed:{result.get('status', 'unknown')}"
+    if not result.get("post_id") and _transient_failure(result) and int(slot.get("retries", 0)) < SLOT_RETRIES:
+        # A network drop or model error says nothing about the story: give it one more go.
+        slot["retries"] = int(slot.get("retries", 0)) + 1
+        slot["status"] = "pending"
     save_plan(plan)
+
+
+SLOT_RETRIES = 1
+
+
+def _transient_failure(result: Dict[str, Any]) -> bool:
+    """True for failures caused by the plumbing (LLM/network/render), not by the story or the gate."""
+    from src import ops
+    if ops.cycle_outcome(result) != "failed":
+        return False  # blocked by the quality gate, skipped or capped: retrying would not help
+    return str(result.get("status") or "") in ("llm_failed", "llm_unavailable", "error", "render_failed") \
+        or any(w in str(result.get("reason") or result.get("error") or "")
+               for w in ("ConnectError", "Timeout", "HTTP 5", "Transport"))
 
 
 def candidate_from_slot(slot: Dict[str, Any]) -> Dict[str, Any]:

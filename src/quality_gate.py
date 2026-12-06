@@ -183,6 +183,47 @@ def check_numeric_grounding(post_record: Dict[str, Any], source_text: str) -> Qu
     }
 
 
+def _norm_lab(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def _known_labs() -> Dict[str, str]:
+    """Normalised name -> display name for every lab Reach can credit."""
+    from src.persona_manager import PERSONA_REGISTRY, SHARED_THEME_LABS, lab_domains
+    names = {t["lab"] for t in PERSONA_REGISTRY.values()} | set(SHARED_THEME_LABS.values())
+    names |= {v.get("lab", "") for v in lab_domains().values()}
+    names.discard("AI Labs")
+    return {_norm_lab(n): n for n in names if n}
+
+
+def check_attribution(post_record: Dict[str, Any]) -> QualityCheckItem:
+    """The lab a caption credits ("Source: X (domain)" and the lead hashtag) must be the lab
+    that owns the source domain. Catches e.g. a mistral.ai story captioned "Source: DeepSeek"."""
+    from src.persona_manager import lab_for_url
+    owner = lab_for_url(post_record.get("source_url", ""))
+    if not owner:
+        return {"name": "attribution", "passed": True, "detail": "Source is not an official lab domain; nothing to match"}
+    expected = owner.get("lab", "")
+    known = _known_labs()
+    problems = []
+    try:
+        captions = json.loads(post_record.get("captions_json") or "{}")
+    except (ValueError, TypeError):
+        captions = {}
+    for platform, text in (captions or {}).items():
+        if not isinstance(text, str):
+            continue
+        for credited in re.findall(r"Source:\s*([^\n(]+?)\s*\(", text):
+            if _norm_lab(credited) in known and _norm_lab(credited) != _norm_lab(expected):
+                problems.append(f"{platform}: 'Source: {credited.strip()}' but the source is {expected}")
+        tags = re.findall(r"#(\w+)", text)
+        if tags and _norm_lab(tags[0]) in known and _norm_lab(tags[0]) != _norm_lab(expected):
+            problems.append(f"{platform}: lead hashtag #{tags[0]} but the source is {expected}")
+    if problems:
+        return {"name": "attribution", "passed": False, "detail": "; ".join(problems)[:500]}
+    return {"name": "attribution", "passed": True, "detail": f"Credits {expected}"}
+
+
 def check_source_tier(source_url: str) -> QualityCheckItem:
     """Verify that source URL domain belongs to approved feeds or academic repositories."""
     if not source_url:
@@ -274,8 +315,9 @@ def check_media_validation(media_refs: List[MediaRef], format_type: str) -> Qual
                     vqa = audit_rendered_video_visuals(Path(loc))
                     if not vqa.get("passed", True) and vqa.get("critical_errors"):
                         violations.append(f"Visual QA: {'; '.join(vqa['critical_errors'][:2])}")
-                except Exception as vqa_err:
-                    logger.debug("Visual QA check bypassed: %s", vqa_err)
+                except Exception as vqa_err:  # fail closed: an unchecked video never goes out
+                    logger.warning("[Quality Gate] Visual QA crashed on %s: %s", loc, vqa_err)
+                    violations.append(f"Visual QA could not run: {type(vqa_err).__name__}: {str(vqa_err)[:120]}")
 
     if violations:
         return {
@@ -545,6 +587,7 @@ def evaluate(
 
     # Layer 1: Deterministic Checks
     checks.append(check_numeric_grounding(post_record, source_text))
+    checks.append(check_attribution(post_record))
 
     if bypass_allowlist_for_testing:
         checks.append({"name": "source_tier", "passed": True, "detail": "Allowlist bypassed for test harness"})

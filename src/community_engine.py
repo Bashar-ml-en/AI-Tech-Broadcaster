@@ -17,6 +17,7 @@ Safety invariants:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -578,7 +579,6 @@ def draft_brand_reply(
         return ""
 
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    model = os.getenv("DIRECTOR_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
     has_key = bool(api_key and "YOUR_GEMINI" not in api_key and "YOUR_" not in api_key and len(api_key) > 10)
 
     if has_key:
@@ -603,26 +603,19 @@ def draft_brand_reply(
             f"Comment Intent: {norm_intent}\n"
             f"Follower Comment: {comment_text}\n"
         )
-        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.3, "maxOutputTokens": 180},
-        }
+        # Through the shared client: model pools, daily budget, tracing, and the key in a header.
         try:
-            with _http_client(client, timeout=20.0) as c:
-                resp = c.post(endpoint, json=payload)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    candidates = data.get("candidates") or []
-                    if candidates:
-                        parts = ((candidates[0].get("content") or {}).get("parts") or [])
-                        text_out = "".join(str(p.get("text") or "") for p in parts).strip()
-                        if text_out:
-                            return _sanitize_reply_candidate(text_out, comment_text, norm_intent, post_context)
-                else:
-                    logger.warning("[community_engine] Gemini reply draft HTTP %s; falling back.", resp.status_code)
-        except Exception as exc:
-            logger.warning("[community_engine] Gemini reply draft error: %s; using deterministic fallback.", exc)
+            from src import llm_client
+            data = llm_client.generate_json(
+                prompt + '\nReturn JSON only: {"reply": "<the reply text>"}',
+                purpose="community_reply", temperature=0.3, timeout=20.0, max_attempts=2,
+                required_keys=("reply",),
+                client_factory=(lambda: contextlib.nullcontext(client)) if client is not None else None)
+            text_out = str(data.get("reply") or "").strip()
+            if text_out:
+                return _sanitize_reply_candidate(text_out, comment_text, norm_intent, post_context)
+        except Exception as exc:  # noqa: BLE001 - any LLM failure falls back to the grounded reply
+            logger.warning("[community_engine] Gemini reply draft failed: %s; using deterministic fallback.", exc)
 
     return _deterministic_brand_reply(comment_text, norm_intent, post_context)
 

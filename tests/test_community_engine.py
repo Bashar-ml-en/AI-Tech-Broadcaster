@@ -397,7 +397,7 @@ def test_draft_brand_reply_clean_gemini_response_and_deterministic_fallback(monk
                         "content": {
                             "parts": [
                                 {
-                                    "text": "Great question! Per the @Eraof_Ai breakdown, FP8 cuts KV-cache VRAM usage roughly in half."
+                                    "text": '{"reply": "Great question! Per the @Eraof_Ai breakdown, FP8 cuts KV-cache VRAM usage roughly in half."}'
                                 }
                             ]
                         }

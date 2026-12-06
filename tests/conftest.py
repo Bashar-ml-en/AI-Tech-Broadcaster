@@ -70,6 +70,7 @@ def _isolate_runtime_state(tmp_path, monkeypatch):
     monkeypatch.setenv("EDITORIAL_CONFIG_PATH", str(tmp_path / "editorial.json"))
     monkeypatch.setenv("YOUTUBE_COOLDOWN_PATH", str(tmp_path / "youtube_cooldown.json"))
     monkeypatch.setenv("LIVE_STATUS_PATH", str(tmp_path / "live_status.json"))
+    monkeypatch.setenv("TRACE_DB_PATH", str(tmp_path / "traces.db"))
     monkeypatch.delenv("HEALTHCHECK_URL", raising=False)
     monkeypatch.delenv("DASHBOARD_TOKEN", raising=False)
     monkeypatch.delenv("AUDIENCE_UTC_OFFSET_HOURS", raising=False)

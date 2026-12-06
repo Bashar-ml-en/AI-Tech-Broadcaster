@@ -8,6 +8,7 @@ Usage:
     python manage.py review        # Terminal-based interactive HITL review queue
 """
 
+import logging
 import os
 import sys
 import json
@@ -1194,6 +1195,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         cmd_review()
     elif args.command == "run":
         from src import scheduler
+        from src.log_setup import file_handler as _fh
+        # The 24/7 agent logs every decision (skips, gate verdicts, retries) at INFO, not just warnings.
+        _root = logging.getLogger()
+        _root.setLevel(os.getenv("LOG_LEVEL", "INFO"))
+        if _fh() not in _root.handlers:
+            _root.addHandler(_fh())
         if os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_ADMIN_IDS", "").strip():
             # Approval buttons and admin commands arrive by polling (no webhook needed).
             import threading
