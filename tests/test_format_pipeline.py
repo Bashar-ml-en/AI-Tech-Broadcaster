@@ -77,7 +77,7 @@ def test_scheduler_story_brief_once_per_day_after_hour(monkeypatch, tmp_path):
     monkeypatch.setenv("STORY_MODE", "daily_brief")
     monkeypatch.setenv("STORY_BRIEF_EARLIEST_HOUR_UTC", "15")
     calls = []
-    monkeypatch.setattr(story_brief, "run_daily_brief", lambda now=None: calls.append(now) or {"post_id": 9})
+    monkeypatch.setattr(story_brief, "run_daily_brief", lambda now=None: calls.append(now) or {"status": "published", "post_id": 9})
     s = scheduler.Scheduler(scheduler.SchedulerState(tmp_path / "s.json"))
     morning, evening = (datetime(2026, 11, 30, h, tzinfo=timezone.utc).timestamp() for h in (9, 18))
     assert s.run_format("story", morning)["status"] == "waiting"

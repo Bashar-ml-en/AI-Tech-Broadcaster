@@ -68,6 +68,9 @@ def _isolate_runtime_state(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAIN_PLAN_PATH", str(tmp_path / "brain_plan.json"))
     monkeypatch.setenv("EDITORIAL_CONFIG_PATH", str(tmp_path / "editorial.json"))
     monkeypatch.setenv("YOUTUBE_COOLDOWN_PATH", str(tmp_path / "youtube_cooldown.json"))
+    monkeypatch.setenv("LIVE_STATUS_PATH", str(tmp_path / "live_status.json"))
+    monkeypatch.delenv("HEALTHCHECK_URL", raising=False)
+    monkeypatch.delenv("DASHBOARD_TOKEN", raising=False)
     yield
 
 

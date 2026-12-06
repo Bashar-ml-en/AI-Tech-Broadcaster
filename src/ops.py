@@ -67,6 +67,7 @@ def resume() -> None:
     _write(_pause_path(), {"paused": False, "at": time.time()})
     state = _read(_ops_path())
     state["consecutive_failures"] = 0
+    state["consecutive_blocks"] = 0
     _write(_ops_path(), state)
 
 
@@ -89,14 +90,52 @@ def alert(text: str, key: Optional[str] = None, min_gap_s: float = 3600.0,
     return res
 
 
-def record_cycle(fmt: str, res: Optional[Dict[str, Any]], sender=None) -> Dict[str, Any]:
-    """Track outcomes; alert on failures, blocks and budget; auto-pause after N failures in a row."""
+PUBLISHED_OVERALL = {"published", "partial", "simulated", "draft"}
+
+
+def cycle_outcome(res: Optional[Dict[str, Any]]) -> str:
+    """One word for what a cycle achieved: published | blocked | failed | skipped.
+
+    A cycle that wrote a post the quality gate then stopped is "blocked", not a success:
+    only "published" may use up a daily cap or reset the failure counters.
+    """
     res = res or {}
     status = str(res.get("status") or "")
     overall = str(((res.get("dispatch_result") or {}).get("overall")) or "")
-    state = _read(_ops_path())
-    out: Dict[str, Any] = {"status": status}
     if status in FAILURE_STATUSES or overall == "failed":
+        return "failed"
+    if overall == "blocked" or status == "blocked":
+        return "blocked"
+    if res.get("post_id") and (overall in PUBLISHED_OVERALL or status in PUBLISHED_OVERALL
+                               or (not overall and status == "success")):
+        return "published"
+    return "skipped"
+
+
+def _remember(state: Dict[str, Any], fmt: str, res: Dict[str, Any], outcome: str) -> None:
+    """Keep the last 20 cycle outcomes for the live dashboard."""
+    if outcome == "skipped" and not res.get("post_id"):
+        return
+    disp = res.get("dispatch_result") or {}
+    recent = state.setdefault("recent_cycles", [])
+    recent.append({
+        "at": time.time(), "format": fmt, "outcome": outcome, "status": res.get("status"),
+        "post_id": res.get("post_id"), "story": str(res.get("selected_story") or res.get("story") or "")[:140],
+        "reason": str(disp.get("reason") or res.get("message") or res.get("error") or res.get("reason") or "")[:240],
+    })
+    del recent[:-20]
+
+
+def record_cycle(fmt: str, res: Optional[Dict[str, Any]], sender=None) -> Dict[str, Any]:
+    """Track outcomes; alert on failures and blocks; auto-pause after N failures or N blocks in a row."""
+    res = res or {}
+    status = str(res.get("status") or "")
+    overall = str(((res.get("dispatch_result") or {}).get("overall")) or "")
+    outcome = cycle_outcome(res)
+    state = _read(_ops_path())
+    _remember(state, fmt, res, outcome)
+    out: Dict[str, Any] = {"status": status, "outcome": outcome}
+    if outcome == "failed":
         n = int(state.get("consecutive_failures", 0)) + 1
         state["consecutive_failures"] = n
         state.setdefault("failures_today", {})
@@ -116,13 +155,30 @@ def record_cycle(fmt: str, res: Optional[Dict[str, Any]], sender=None) -> Dict[s
     if status == "llm_quota_exhausted":
         alert("🧮 AI budget or quota for today is used up; publishing waits until it resets.",
               key="llm_budget", min_gap_s=6 * 3600, sender=sender)
-    if overall == "blocked":
-        alert(f"🛑 Quality gate blocked a {fmt}: {res.get('selected_story', '')[:120]}", key=f"blocked:{res.get('post_id')}",
-              sender=sender)
-    if res.get("post_id") and status not in FAILURE_STATUSES:
-        state["consecutive_failures"] = 0
+    if outcome == "blocked":
+        n = int(state.get("consecutive_blocks", 0)) + 1
+        state["consecutive_blocks"] = n
         _write(_ops_path(), state)
+        reason = str((res.get("dispatch_result") or {}).get("reason") or "")[:200]
+        limit = int(os.getenv("AUTO_PAUSE_AFTER_BLOCKS", "3"))
+        if limit and n >= limit and not paused():
+            pause(f"{n} posts in a row blocked by the quality gate (last: {fmt}: {reason})"[:300], by="auto")
+            alert(f"⏸️ Publishing PAUSED: the quality gate blocked {n} posts in a row.\nLast reason: {reason}\n"
+                  "Check the scripts, then run: manage.py resume", key="auto_pause_blocks", min_gap_s=0, sender=sender)
+            out["auto_paused"] = True
+        else:
+            alert(f"🛑 Quality gate blocked a {fmt}: {str(res.get('selected_story', ''))[:120]}\n{reason}",
+                  key=f"blocked:{res.get('post_id')}", sender=sender)
+        return out
+    if outcome == "published":
+        state["consecutive_failures"] = 0
+        state["consecutive_blocks"] = 0
+    _write(_ops_path(), state)
     return out
+
+
+def recent_cycles() -> list:
+    return list(_read(_ops_path()).get("recent_cycles") or [])
 
 
 def heartbeat_due(now: Optional[float] = None) -> bool:

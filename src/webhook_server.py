@@ -61,8 +61,8 @@ STAGING_DIR.mkdir(parents=True, exist_ok=True)
 
 # Comprehensive file & console logging
 log_file = LOGS_DIR / "broadcaster.log"
-file_handler = logging.FileHandler(str(log_file), encoding="utf-8")
-file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+from src.log_setup import file_handler as _shared_file_handler  # noqa: E402
+file_handler = _shared_file_handler()
 
 stream_handler = logging.StreamHandler(sys.stderr)
 stream_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
@@ -190,6 +190,61 @@ async def admin_api_key_middleware(request: Request, call_next):
         if denied is not None:
             return denied
     return await call_next(request)
+
+
+# ---------------------------------------------------------------------------
+# Private dashboard: when DASHBOARD_TOKEN is set, the dashboard and every /api read route need it
+# (cookie, or ?token= once to set the cookie). Public pages, OAuth callbacks and webhooks stay open.
+# ---------------------------------------------------------------------------
+DASHBOARD_COOKIE = "eoa_dash"
+DASHBOARD_PAGES = frozenset({"/", "/studio", "/api", "/dashboard", "/api/studio"})
+DASHBOARD_OPEN_PREFIXES = ("/api/health", "/api/auth/", TELEGRAM_WEBHOOK_PATH)
+
+
+def brand_host() -> str:
+    """Host of the public brand site (PUBLIC_SITE_URL), when it is a custom domain."""
+    from urllib.parse import urlparse
+    host = (urlparse(os.getenv("PUBLIC_SITE_URL", "")).hostname or "").lower()
+    return "" if not host or host.endswith("vercel.app") else host
+
+
+def _is_brand_home(request: Request) -> bool:
+    host = (request.headers.get("host") or "").split(":")[0].lower()
+    bh = brand_host()
+    return bool(bh) and host in (bh, f"www.{bh}") and (request.url.path.rstrip("/") or "/") == "/"
+
+
+def _dashboard_gated(request: Request) -> bool:
+    if request.method.upper() not in ("GET", "HEAD"):
+        return False  # writes are covered by ADMIN_API_KEY
+    path = request.url.path.rstrip("/") or "/"
+    if path.startswith(DASHBOARD_OPEN_PREFIXES):
+        return False
+    if path in DASHBOARD_PAGES:
+        return not _is_brand_home(request)
+    return path.startswith("/api/")
+
+
+@app.middleware("http")
+async def dashboard_token_middleware(request: Request, call_next):
+    expected = os.getenv("DASHBOARD_TOKEN", "").strip()
+    if not expected or not _dashboard_gated(request):
+        return await call_next(request)
+    from_query = request.query_params.get("token", "")
+    provided = from_query or request.cookies.get(DASHBOARD_COOKIE, "") or _extract_api_key(request)
+    accepted = [t for t in (expected, os.getenv("ADMIN_API_KEY", "").strip()) if t]
+    ok = bool(provided) and any(hmac.compare_digest(provided.encode(), t.encode()) for t in accepted)
+    if not ok:
+        if request.url.path.startswith("/api/"):
+            return JSONResponse(status_code=401, content={"detail": "Dashboard token required.", "auth_required": True})
+        return HTMLResponse("<!doctype html><meta name=viewport content='width=device-width'>"
+                            "<body style='font:16px system-ui;background:#0b0d12;color:#e9ebef;padding:40px'>"
+                            "<h1>Private dashboard</h1><p>Open this page once with <code>?token=YOUR_DASHBOARD_TOKEN</code>.</p>",
+                            status_code=401)
+    response = await call_next(request)
+    if from_query:
+        response.set_cookie(DASHBOARD_COOKIE, expected, max_age=30 * 86400, httponly=True, secure=True, samesite="lax")
+    return response
 
 
 def verify_telegram_webhook_secret(request: Request) -> Optional[Response]:
@@ -2097,12 +2152,51 @@ def _inject_dashboard_auth_shim(page: str) -> str:
     return _DASHBOARD_AUTH_SHIM + page
 
 
+@app.get("/api/live")
+def live_agent_status():
+    """The running agent's latest heartbeat snapshot (from R2 on Vercel, the local file on the Mac)."""
+    from src import live_status
+    now = time.time()
+    cached = _LIVE_CACHE.get("data")
+    if cached and now - _LIVE_CACHE.get("at", 0) < 30:
+        data = dict(cached)
+        data["age_s"] = int(now - float(data.get("heartbeat") or now))
+        data["stale"] = data.get("available", False) is False or data["age_s"] > live_status.STALE_AFTER_S
+        return data
+    try:
+        data = live_status.read_remote(now=now)
+    except Exception as exc:  # noqa: BLE001
+        data = {"available": False, "stale": True, "reason": f"could not read status: {type(exc).__name__}"}
+    _LIVE_CACHE.update({"data": data, "at": now})
+    return data
+
+
+_LIVE_CACHE: Dict[str, Any] = {}
+
+
+def _brand_home_response() -> HTMLResponse:
+    from src import public_pages
+    latest = []
+    try:
+        with get_db_connection() as conn:
+            rows = conn.execute(
+                "SELECT headline, source_url FROM posts WHERE publish_status IN ('published', 'partial') "
+                "ORDER BY id DESC LIMIT 8").fetchall()
+        latest = [(r["headline"], r["source_url"]) for r in rows]
+    except Exception as exc:  # noqa: BLE001 - the home page renders without the list
+        logger.warning("brand home: latest posts unavailable: %s", exc)
+    return HTMLResponse(public_pages.home_page(latest))
+
+
 @app.get("/", response_class=HTMLResponse)
+@app.get("/dashboard", response_class=HTMLResponse)
 @app.get("/studio", response_class=HTMLResponse)
 @app.get("/api", response_class=HTMLResponse)
 @app.get("/api/", response_class=HTMLResponse)
 @app.get("/api/studio", response_class=HTMLResponse)
-def executive_studio_dashboard():
+def executive_studio_dashboard(request: Request):
+    if _is_brand_home(request):
+        return _brand_home_response()
     # Attempt to load Aegis Cybernetic Command template across local and Vercel serverless environments
     possible_paths = [
         root_dir / "src" / "templates" / "aegis_dashboard.html",

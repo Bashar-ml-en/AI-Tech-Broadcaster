@@ -220,7 +220,9 @@ class Scheduler:
         finally:
             self.status["phase"] = "idle"
         res = res or {"status": "no_new_stories"}
-        if res.get("post_id"):
+        from src import ops
+        res["outcome"] = ops.cycle_outcome(res)
+        if res["outcome"] == "published":  # blocked or failed posts never use up a daily cap
             self.state.bump(fmt, now)
         self._record(fmt, res)
         res["_ops_recorded"] = True
@@ -261,13 +263,22 @@ class Scheduler:
 
         top = fresh[0]
         logger.info("[Scheduler] BREAKING fast lane -> %s: %s (score %.1f)", fmt, top["headline"], top["score"])
-        self.state.remember_breaking(top["url"])
         res = self._run_cycle(fmt, now, candidates=[top])
-        if res.get("post_id"):
+        outcome = res.get("outcome")
+        attempts = self.state.data.setdefault("breaking_attempts", {})
+        attempts[top["url"]] = int(attempts.get(top["url"], 0)) + 1
+        # Only a publish or a final gate block retires the story; a render/network failure may retry once.
+        if outcome in ("published", "blocked") or attempts[top["url"]] >= 2:
+            self.state.remember_breaking(top["url"])
+            attempts.pop(top["url"], None)
+        if len(attempts) > 50:
+            self.state.data["breaking_attempts"] = dict(list(attempts.items())[-50:])
+        if outcome == "published":
             self.state.mark("breaking_publish", now)
             # A breaking publish also satisfies that format's next regular slot.
             self.state.mark(fmt, now)
-        return {"status": "published" if res.get("post_id") else res.get("status"), "story": top["headline"], "result": res}
+        return {"status": "published" if outcome == "published" else res.get("status"),
+                "outcome": outcome, "story": top["headline"], "result": res, "_ops_recorded": True}
 
     def run_format(self, fmt: str, now: float) -> Dict[str, Any]:
         cap = self._cap_reached(fmt, now)
@@ -302,7 +313,8 @@ class Scheduler:
         from src import story_brief
 
         res = story_brief.run_daily_brief(now)
-        if res.get("post_id"):
+        from src import ops
+        if ops.cycle_outcome(res) == "published":
             self.state.data["story_brief_day"] = day
             self.state.bump("story", now)
         return res
@@ -421,6 +433,12 @@ class Scheduler:
                 outcome["heartbeat"] = ops.heartbeat(self.state.data["daily"].get(SchedulerState._day(now), {}), now)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[Scheduler] heartbeat failed: %s", exc)
+
+        try:
+            from src import live_status
+            live_status.publish(self.state.data, now)
+        except Exception as exc:  # noqa: BLE001 - the dashboard feed must never stop the agent
+            logger.warning("[Scheduler] live status failed: %s", exc)
 
         self.status["last_tick"] = now
         return outcome

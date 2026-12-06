@@ -81,9 +81,10 @@ load_dotenv(dotenv_path=env_path)
 logger = logging.getLogger("broadcast_pipeline")
 log_file = root_dir / "storage" / "logs" / "broadcaster.log"
 log_file.parent.mkdir(parents=True, exist_ok=True)
-file_handler = logging.FileHandler(str(log_file), encoding="utf-8")
-file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-logger.addHandler(file_handler)
+from src.log_setup import file_handler as _shared_file_handler  # noqa: E402
+file_handler = _shared_file_handler()
+if file_handler not in logger.handlers and file_handler not in logging.getLogger().handlers:
+    logger.addHandler(file_handler)  # the web app's root logger may already write here
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -1497,6 +1498,7 @@ def _evaluate_and_dispatch_asset(
             return {
                 "post_id": post_id,
                 "overall": "blocked",
+                "reason": reason,
                 "results": [],
                 "timestamp": int(time.time()),
                 "scorecard": gate_res.get("scorecard")
@@ -1562,6 +1564,22 @@ def _evaluate_and_dispatch_asset(
     return dispatch_res
 
 
+# A full post needs roughly this many AI calls (curator, script, revise, hooks, captions, judges).
+CALLS_PER_POST = 10
+
+
+def _ai_budget_problem() -> Optional[str]:
+    """Why a new post should not start: today's call budget or the judge pool can't finish it."""
+    if not llm_client.is_configured() or llm_client.allow_template_fallback():
+        return None
+    limit = llm_client.daily_call_limit()
+    if limit and llm_client.calls_today() + CALLS_PER_POST > limit:
+        return f"only {max(0, limit - llm_client.calls_today())} AI calls left today; a post needs about {CALLS_PER_POST}"
+    if llm_client.quota_blocked_until() or llm_client.quota_blocked_until(purpose="reality_judge"):
+        return "the writer or judge model pool is out of daily quota"
+    return None
+
+
 def execute_broadcast_cycle(
     target_format: Optional[str] = None,
     candidates_override: Optional[List[Dict[str, Any]]] = None,
@@ -1591,10 +1609,10 @@ def execute_broadcast_cycle(
             logger.error("Broadcast cycle skipped: no LLM configured (set GEMINI_API_KEY). Failing closed; nothing published.")
             return {"status": "llm_unavailable", "message": "No LLM configured; refusing to publish template content."}
         # Skip when either pool is spent: without the judges every post would be written, rendered and then blocked.
-        if (llm_client.is_configured() and not llm_client.allow_template_fallback()
-                and (llm_client.quota_blocked_until() or llm_client.quota_blocked_until(purpose="reality_judge"))):
-            logger.error("Broadcast cycle skipped: the AI provider's daily quota is used up. Nothing published.")
-            return {"status": "llm_quota_exhausted", "message": "Daily AI quota used up; retrying after it resets."}
+        budget_problem = _ai_budget_problem()
+        if budget_problem:
+            logger.error("Broadcast cycle skipped: %s. Nothing published.", budget_problem)
+            return {"status": "llm_quota_exhausted", "message": f"Skipped: {budget_problem}; retrying after it resets."}
         llm_client.reset_models_used()
         logger.info("=== STARTING 5-STAGE AUTONOMOUS BROADCAST CYCLE (target_format=%s) ===", target_format)
         # The breaking-news fast lane hands over specific, already-ranked official signals.
@@ -1660,6 +1678,10 @@ def execute_broadcast_cycle(
             briefs = route_format_briefs(post_script, selected, format_target="post")
             post_brief = briefs["post"]
             post_style = _resolve_render_style(post_brief, "post")
+            if llm_client.quota_blocked_until(purpose="reality_judge"):
+                # The judges can't clear it today: don't spend a render on a post that would be blocked.
+                logger.error("post not rendered: the judge model pool ran out of quota mid-cycle.")
+                return {"status": "llm_quota_exhausted", "message": "Judge pool out of quota before render; nothing rendered."}
 
             logger.info("Generating 7-Page Poster Carousel Deck for **POST** (Style Theme: %s)...", post_style.upper())
             post_slides = _render_deck_with_style(generate_carousel_deck, post_brief, f"post_deck_{timestamp}", post_style)
@@ -1725,6 +1747,10 @@ def execute_broadcast_cycle(
             briefs = route_format_briefs(reel_script, selected, format_target="reel")
             reel_brief = briefs["reel"]
             reel_style = _resolve_render_style(reel_brief, "reel")
+            if llm_client.quota_blocked_until(purpose="reality_judge"):
+                # The judges can't clear it today: don't spend a render on a post that would be blocked.
+                logger.error("reel not rendered: the judge model pool ran out of quota mid-cycle.")
+                return {"status": "llm_quota_exhausted", "message": "Judge pool out of quota before render; nothing rendered."}
 
             logger.info("Synthesizing 9:16 Vertical Motion Video for **REELS** (Style Theme: %s)...", reel_style.upper())
             reel_video_path = ""

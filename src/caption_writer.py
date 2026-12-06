@@ -191,6 +191,8 @@ def _llm_captions(f: Dict[str, str], *, url: str, lab: str, fmt: str, platforms:
     prompt = f"""Write social captions for an AI news {fmt} from the Era of AI news desk.
 Use ONLY these facts. Third person. No markdown, no asterisks, no hype words, no emojis spam (max 2).
 Every number you use must appear in the FACTS. Never write as the company or any person.
+For instagram and facebook, end the body with one short line that names who to send it to
+(for example: "Send this to a friend who ships with ChatGPT."). Make it specific to this story, never generic.
 
 FACTS:
 title: {f.get('title')}
