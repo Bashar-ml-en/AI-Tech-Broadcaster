@@ -170,6 +170,7 @@ def test_pipeline_direct_telegram_follows_publish_mode(sent, media, tmp_path, mo
     from src import pipeline
     _set_mode(monkeypatch, mode)
     monkeypatch.setenv("TELEGRAM_MIRROR", "false")
+    monkeypatch.setenv("ENABLED_PLATFORMS", "instagram,telegram")
     monkeypatch.setattr(pipeline, "evaluate_quality_gate", lambda *a, **k: {"decision": "pass"})
     monkeypatch.setattr(pipeline, "dispatch_autonomous_broadcast",
                         lambda *a, **k: {"overall": "simulated", "results": [], "timestamp": 0})
@@ -179,6 +180,21 @@ def test_pipeline_direct_telegram_follows_publish_mode(sent, media, tmp_path, mo
         captions={"telegram": "t"}, media_refs=[{"local_path": media}], source_text="s", target_chats=[])
     assert len(res["results"]) == count  # a dry run is never recorded as a Telegram publish
     assert len(sent) == count
+
+
+def test_pipeline_skips_telegram_channel_when_not_enabled(sent, media, tmp_path, monkeypatch):
+    from src import pipeline
+    _set_mode(monkeypatch, "auto")
+    monkeypatch.setenv("TELEGRAM_MIRROR", "false")
+    monkeypatch.setenv("ENABLED_PLATFORMS", "instagram")
+    monkeypatch.setattr(pipeline, "evaluate_quality_gate", lambda *a, **k: {"decision": "pass"})
+    monkeypatch.setattr(pipeline, "dispatch_autonomous_broadcast",
+                        lambda *a, **k: {"overall": "failed", "results": [], "timestamp": 0})
+    monkeypatch.setattr(pipeline, "DATABASE_PATH", str(tmp_path / "x.db"))
+    res = pipeline._evaluate_and_dispatch_asset(
+        post_id=1, source_url="https://openai.com/x", headline="h", format_type="reel", hook="h", body="b", cta="c",
+        captions={"telegram": "t"}, media_refs=[{"local_path": media}], source_text="s", target_chats=[])
+    assert res["results"] == [] and len(sent) == 0  # Instagram only: the public channel stays untouched
 
 
 def test_no_new_unguarded_telegram_media_sender():

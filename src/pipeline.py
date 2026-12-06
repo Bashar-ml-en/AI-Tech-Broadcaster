@@ -1517,7 +1517,9 @@ def _evaluate_and_dispatch_asset(
     tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     tg_chan = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
     mirror_already_sent = os.getenv("TELEGRAM_MIRROR", "false").lower() in ("true", "1", "yes")
-    if tg_token and tg_chan and not mirror_already_sent:
+    # The public channel is a platform like any other: only post there when it is enabled.
+    telegram_enabled = "telegram" in [p.strip().lower() for p in os.getenv("ENABLED_PLATFORMS", "").split(",")]
+    if tg_token and tg_chan and telegram_enabled and not mirror_already_sent:
         try:
             caption_text = captions.get("telegram") or captions.get("short_form", f"{headline}\n\n#AI #EraOfAI")
             local_files = [m.get("local_path") for m in media_refs if m.get("local_path")]

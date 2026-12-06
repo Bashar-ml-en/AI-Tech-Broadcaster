@@ -26,6 +26,7 @@ os.environ.update({
     "PUBLISH_MODE": "simulate",
     "TELEGRAM_MIRROR": "false",
     "DATABASE_PATH": str(_TMP / "tests.db"),
+    "BROADCASTER_LOG_PATH": str(_TMP / "broadcaster.log"),  # tests never write the agent's real log
     "ERA_TEST_NETGUARD": "1",
     "ERA_TEST_NETGUARD_LOG": str(_TMP / "blocked.log"),
     "PYTHONPATH": os.pathsep.join(filter(None, [str(_GUARD_DIR), os.environ.get("PYTHONPATH", "")])),

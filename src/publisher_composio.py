@@ -149,6 +149,26 @@ def _file(path: str) -> str:
     return str(Path(path).resolve())
 
 
+def _public_urls(media_refs: Optional[List[MediaRef]]) -> Dict[str, str]:
+    """Local file name (and stem) -> verified public https URL from R2 staging."""
+    out: Dict[str, str] = {}
+    for m in media_refs or []:
+        url, local = str(m.get("public_url") or ""), str(m.get("local_path") or "")
+        if url.startswith("https://") and local:
+            out[Path(local).name] = url
+            out[Path(local).stem] = url
+    return out
+
+
+def _media_arg(path: str, urls: Dict[str, str]) -> Dict[str, Any]:
+    """Prefer the public URL (Instagram fetches it); fall back to the SDK's file upload."""
+    is_video = path.lower().endswith((".mp4", ".mov"))
+    url = urls.get(Path(path).name) or urls.get(Path(path).stem)
+    if url:
+        return {"video_url" if is_video else "image_url": url}
+    return {"video_file" if is_video else "image_file": _file(path)}
+
+
 # ------------------------------------------------------------------ publish
 def publish_to_instagram_composio(post_record: Dict[str, Any], media_refs: Optional[List[MediaRef]] = None,
                                   client: Any = None) -> PlatformResult:
@@ -169,14 +189,15 @@ def publish_to_instagram_composio(post_record: Dict[str, Any], media_refs: Optio
         videos = [p for p in paths if p.lower().endswith((".mp4", ".mov"))]
         images = [_jpeg(p) for p in paths if p.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
 
+        urls = _public_urls(media_refs)
         if fmt == "story":
-            return _publish_story(c, videos or images, start)
+            return _publish_story(c, videos or images, start, urls)
 
         if fmt in ("reel", "video") or (videos and not images):
             if not videos:
                 return _result("skipped", start, error_code="NO_VIDEO", error_message="A reel needs an MP4 file.")
             created = c.execute("INSTAGRAM_POST_IG_USER_MEDIA", {
-                "ig_user_id": IG_USER, "video_file": _file(videos[0]), "media_type": "REELS",
+                "ig_user_id": IG_USER, **_media_arg(videos[0], urls), "media_type": "REELS",
                 "caption": caption, "share_to_feed": True})
             wait = VIDEO_WAIT_S
         elif len(images) >= 2:
@@ -184,7 +205,7 @@ def publish_to_instagram_composio(post_record: Dict[str, Any], media_refs: Optio
                 "ig_user_id": IG_USER, "child_image_files": [_file(p) for p in images[:10]], "caption": caption})
             wait = IMAGE_WAIT_S
         elif images:
-            args = {"ig_user_id": IG_USER, "image_file": _file(images[0]), "caption": caption}
+            args = {"ig_user_id": IG_USER, **_media_arg(images[0], urls), "caption": caption}
             alt = ((post_record.get("alt_texts") or [None])[0])
             if alt:
                 args["alt_text"] = str(alt)[:1000]
@@ -207,13 +228,14 @@ def publish_to_instagram_composio(post_record: Dict[str, Any], media_refs: Optio
         return _result("failed", start, error_code="COMPOSIO_EXCEPTION", error_message=f"{type(exc).__name__}: {exc}"[:300])
 
 
-def _publish_story(c: Any, frames: List[str], start: float) -> PlatformResult:
+def _publish_story(c: Any, frames: List[str], start: float, urls: Optional[Dict[str, str]] = None) -> PlatformResult:
     """Stories take one frame per container; stop at the first failure so frames stay in order."""
     published: List[str] = []
     for path in frames[:10]:
-        key = "video_file" if path.lower().endswith((".mp4", ".mov")) else "image_file"
-        created = c.execute("INSTAGRAM_POST_IG_USER_MEDIA", {"ig_user_id": IG_USER, key: _file(path), "media_type": "STORIES"})
-        published.append(_publish_container(c, str(created.get("id") or ""), VIDEO_WAIT_S if key == "video_file" else IMAGE_WAIT_S))
+        is_video = path.lower().endswith((".mp4", ".mov"))
+        created = c.execute("INSTAGRAM_POST_IG_USER_MEDIA",
+                            {"ig_user_id": IG_USER, **_media_arg(path, urls or {}), "media_type": "STORIES"})
+        published.append(_publish_container(c, str(created.get("id") or ""), VIDEO_WAIT_S if is_video else IMAGE_WAIT_S))
     if not published:
         return _result("skipped", start, error_code="NO_MEDIA", error_message="No story frames.")
     return _result("published", start, remote_id=published[0], note=f"via_composio story_frames={len(published)}")

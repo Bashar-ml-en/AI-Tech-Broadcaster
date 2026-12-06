@@ -171,3 +171,21 @@ def test_reply_blocked_by_kill_switch(monkeypatch):
     monkeypatch.setenv("PUBLISH_MODE", "simulate")
     with pytest.raises(pc.ComposioError):
         pc.reply_to_comment("c1", "hi", client=FakeClient())
+
+
+def test_reel_uses_public_url_when_hosted(live, files):
+    c = FakeClient()
+    ref = {"local_path": files[1], "public_url": "https://media.example.com/renders/r.mp4"}
+    res = pc.publish_to_instagram_composio(_rec("reel"), [ref], client=c)
+    assert res["status"] == "published"
+    create = dict(c.calls)["INSTAGRAM_POST_IG_USER_MEDIA"]
+    assert create["video_url"] == "https://media.example.com/renders/r.mp4" and "video_file" not in create
+
+
+def test_story_frames_use_public_urls(live, files):
+    c = FakeClient()
+    refs = [{"local_path": p, "public_url": f"https://media.example.com/{i}.jpg"} for i, p in enumerate(files[0])]
+    res = pc.publish_to_instagram_composio(_rec("story"), refs, client=c)
+    assert res["status"] == "published"
+    creates = [a for s, a in c.calls if s == "INSTAGRAM_POST_IG_USER_MEDIA"]
+    assert creates and all(a.get("image_url", "").startswith("https://media.example.com/") for a in creates)
