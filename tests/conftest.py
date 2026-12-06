@@ -72,6 +72,7 @@ def _isolate_runtime_state(tmp_path, monkeypatch):
     monkeypatch.setenv("LIVE_STATUS_PATH", str(tmp_path / "live_status.json"))
     monkeypatch.delenv("HEALTHCHECK_URL", raising=False)
     monkeypatch.delenv("DASHBOARD_TOKEN", raising=False)
+    monkeypatch.delenv("AUDIENCE_UTC_OFFSET_HOURS", raising=False)
     yield
 
 

@@ -12,6 +12,7 @@ Supported formats: reel, story, post.
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -310,6 +311,59 @@ BASELINE_MATRICES: Dict[Tuple[str, str], List[List[float]]] = {
 }
 
 
+# Local-time profiles for a single-timezone audience (e.g. Malaysia, UTC+8): Instagram
+# use there peaks at lunch (12-14) and in the evening (19-22), is low from 01-06, and
+# is a little softer at weekends. Index = the audience's LOCAL hour, 0..23.
+_LOCAL_SPEC: Dict[str, Tuple[Tuple[float, ...], Tuple[float, ...]]] = {
+    "reel": (
+        (0.42, 0.26, 0.16, 0.10, 0.10, 0.14, 0.28, 0.50, 0.60, 0.56, 0.52, 0.62,
+         0.82, 0.84, 0.66, 0.58, 0.60, 0.66, 0.74, 0.84, 0.92, 0.94, 0.86, 0.62),
+        (0.98, 1.00, 1.03, 1.03, 1.00, 0.97, 0.96),
+    ),
+    "story": (
+        (0.40, 0.24, 0.15, 0.10, 0.10, 0.16, 0.34, 0.62, 0.80, 0.68, 0.56, 0.60,
+         0.82, 0.82, 0.64, 0.56, 0.58, 0.66, 0.76, 0.84, 0.90, 0.88, 0.76, 0.56),
+        (0.98, 1.00, 1.02, 1.02, 1.00, 0.97, 0.96),
+    ),
+    "post": (
+        (0.36, 0.22, 0.14, 0.10, 0.10, 0.14, 0.28, 0.50, 0.62, 0.62, 0.58, 0.64,
+         0.84, 0.82, 0.64, 0.56, 0.56, 0.62, 0.70, 0.80, 0.88, 0.86, 0.72, 0.50),
+        (0.98, 1.02, 1.04, 1.03, 0.98, 0.92, 0.90),
+    ),
+}
+
+
+def audience_utc_offset() -> Optional[int]:
+    """AUDIENCE_UTC_OFFSET_HOURS (e.g. 8 for Malaysia). Unset = the global US/EU baseline."""
+    raw = os.getenv("AUDIENCE_UTC_OFFSET_HOURS", "").strip()
+    try:
+        off = int(raw)
+    except ValueError:
+        return None
+    return off if -12 <= off <= 14 else None
+
+
+def _local_matrix(format_type: str, offset: int) -> List[List[float]]:
+    """The local-time profile laid out on the UTC weekday x hour grid."""
+    hourly, wd_mult = _LOCAL_SPEC[format_type]
+    out: List[List[float]] = []
+    for wd in range(7):
+        row = []
+        for hr in range(24):
+            local = wd * 24 + hr + offset
+            lwd, lhr = (local // 24) % 7, local % 24
+            row.append(round(max(0.08, min(0.98, hourly[lhr] * wd_mult[lwd])), 4))
+        out.append(row)
+    return out
+
+
+def baseline_matrix(platform: str, format_type: str) -> List[List[float]]:
+    offset = audience_utc_offset()
+    if offset is not None and format_type in _LOCAL_SPEC:
+        return _local_matrix(format_type, offset)
+    return BASELINE_MATRICES[(platform, format_type)]
+
+
 def _load_empirical_slot_epvs(
     platform: str,
     db_path: Optional[Path] = None,
@@ -365,7 +419,7 @@ def heatmap(
     `post_metrics` EPV whenever a slot has >= 8 real observations.
     """
     plat, fmt = _validate_platform_format(platform, format_type)
-    base = BASELINE_MATRICES[(plat, fmt)]
+    base = baseline_matrix(plat, fmt)
     empirical = _load_empirical_slot_epvs(plat, db_path=db_path)
 
     result: List[List[float]] = []

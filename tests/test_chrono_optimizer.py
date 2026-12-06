@@ -286,3 +286,26 @@ def test_format_heatmap_ascii_renders_utc_and_utc8_cleanly(tmp_path: Path):
         assert f"{day}   |" in rendered
     # Ensure pure ASCII output for universal terminal compatibility
     rendered.encode("ascii")
+
+
+def test_audience_timezone_moves_peaks_to_malaysia_evening(monkeypatch, tmp_path):
+    """AUDIENCE_UTC_OFFSET_HOURS=8: reels peak at Malaysian lunch and evening, never at 3am MYT."""
+    from datetime import datetime, timezone
+    from src import chrono_optimizer as co
+    monkeypatch.setenv("AUDIENCE_UTC_OFFSET_HOURS", "8")
+    db = tmp_path / "none.db"
+    wed = lambda h: datetime(2026, 12, 9, h, tzinfo=timezone.utc)  # a Wednesday, hour in UTC
+    assert co.is_peak_window("instagram", "reel", now=wed(13), db_path=db)      # 21:00 MYT
+    assert co.is_peak_window("instagram", "reel", now=wed(4), db_path=db)       # 12:00 MYT
+    assert not co.is_peak_window("instagram", "reel", now=wed(19), db_path=db)  # 03:00 MYT
+    assert not co.is_peak_window("instagram", "reel", now=wed(2), db_path=db)   # 10:00 MYT
+    nxt = co.next_slot("instagram", "reel", now=wed(19), db_path=db)
+    assert 12 <= (nxt.hour + 8) % 24 <= 22  # next slot lands in a Malaysian lunch/evening hour
+
+
+def test_audience_timezone_unset_keeps_global_baseline(monkeypatch):
+    from src import chrono_optimizer as co
+    monkeypatch.delenv("AUDIENCE_UTC_OFFSET_HOURS", raising=False)
+    assert co.baseline_matrix("instagram", "reel") is co.BASELINE_MATRICES[("instagram", "reel")]
+    monkeypatch.setenv("AUDIENCE_UTC_OFFSET_HOURS", "banana")
+    assert co.audience_utc_offset() is None
