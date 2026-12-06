@@ -56,3 +56,30 @@ def test_images_are_brand_marks_and_stages():
     av = get_circular_avatar(p.get("avatar_file"), size=40)
     assert av is not None and av.size == (40, 40)
     assert get_persona_stage_background(p, (544, 960)).size == (544, 960)
+
+
+def test_shared_open_weights_theme_credits_the_real_lab():
+    """Regression: a Mistral story was captioned 'Source: DeepSeek' (#DeepSeek) on 2026-12-06."""
+    cases = [
+        ("Mistral Vibe: The coding agent for chonky codebases", "https://mistral.ai/news/vibe", "Mistral AI"),
+        ("Qwen 4 tops the coding leaderboard", "", "Qwen"),
+        ("Kimi K3 ships a 2M context window", "", "Moonshot AI"),
+        ("GLM-5 released with open weights", "", "Zhipu AI"),
+        ("MiniMax M3 agent model", "", "MiniMax"),
+        ("A new open weights reasoning model", "", "AI Labs"),
+        ("DeepSeek V5 Open Weights", "https://deepseek.com", "DeepSeek"),
+    ]
+    for headline, url, lab in cases:
+        p = detect_persona(headline, url)
+        assert p["id"] == "deepseek", headline  # same visual theme
+        assert p["lab"] == lab and p["company"] == lab, (headline, p["lab"])
+
+
+def test_caption_source_line_uses_the_real_lab():
+    from src.caption_writer import deterministic_caption
+    lab = detect_persona("Mistral Vibe: The coding agent for chonky codebases", "https://mistral.ai/news/vibe")["lab"]
+    f = {"title": "Mistral Vibe", "hook": "Mistral released Vibe.", "mechanism": "It edits large repos.",
+         "implication": "Agents for big codebases.", "proof": "", "question": "", "send_line": ""}
+    cap = deterministic_caption("instagram", f, url="https://mistral.ai/news/vibe", lab=lab, fmt="reel")
+    assert "DeepSeek" not in cap
+    assert "Mistral AI (mistral.ai)" in cap

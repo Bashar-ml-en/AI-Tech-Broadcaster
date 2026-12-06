@@ -118,6 +118,13 @@ _LEGACY_ID_TO_THEME = {
 }
 
 
+# Labs that share the "deepseek" open-weights visual theme. A story about one of them
+# must be credited to that lab, never to DeepSeek; "open weights" alone names no lab.
+SHARED_THEME_LABS = {
+    "qwen": "Qwen", "kimi": "Moonshot AI", "glm": "Zhipu AI", "minimax": "MiniMax", "mistral": "Mistral AI",
+}
+
+
 def _has_word(haystack: str, kw: str) -> bool:
     return bool(re.search(r"\b" + re.escape(kw.lower()) + r"\b", haystack))
 
@@ -139,8 +146,13 @@ def detect_persona(text: str, context: str = "") -> Dict[str, Any]:
         if not haystack:
             continue
         for tid in order:
-            if any(_has_word(haystack, kw) for kw in PERSONA_REGISTRY[tid]["keywords"]):
-                return _finalize(PERSONA_REGISTRY[tid])
+            hit = next((kw for kw in PERSONA_REGISTRY[tid]["keywords"] if _has_word(haystack, kw)), None)
+            if hit:
+                res = _finalize(PERSONA_REGISTRY[tid])
+                if tid == "deepseek" and hit != "deepseek":
+                    # The open-weights theme is shared: credit the lab that actually matched.
+                    res["lab"] = res["company"] = SHARED_THEME_LABS.get(hit, PERSONA_REGISTRY["default"]["lab"])
+                return res
     return _finalize(PERSONA_REGISTRY["default"])
 
 
