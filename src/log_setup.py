@@ -21,9 +21,13 @@ def file_handler() -> logging.Handler:
     global _HANDLER
     with _LOCK:
         if _HANDLER is None:
-            path = Path(os.getenv("BROADCASTER_LOG_PATH", str(Path(__file__).resolve().parent.parent
-                                                             / "storage" / "logs" / "broadcaster.log")))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            _HANDLER = RotatingFileHandler(str(path), maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
+            default = (Path("/tmp/logs/broadcaster.log") if os.getenv("VERCEL")  # read-only file system there
+                       else Path(__file__).resolve().parent.parent / "storage" / "logs" / "broadcaster.log")
+            path = Path(os.getenv("BROADCASTER_LOG_PATH", str(default)))
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _HANDLER = RotatingFileHandler(str(path), maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
+            except OSError:  # never let logging stop the app from starting
+                _HANDLER = logging.StreamHandler()
             _HANDLER.setFormatter(logging.Formatter(LOG_FORMAT))
         return _HANDLER
