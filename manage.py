@@ -1201,6 +1201,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         _root.setLevel(os.getenv("LOG_LEVEL", "INFO"))
         if _fh() not in _root.handlers:
             _root.addHandler(_fh())
+        # HTTP client libraries log full request URLs at INFO, and Telegram URLs carry the bot token.
+        for _noisy in ("httpx", "httpcore", "urllib3", "hpack", "composio"):
+            logging.getLogger(_noisy).setLevel(logging.WARNING)
         if os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_ADMIN_IDS", "").strip():
             # Approval buttons and admin commands arrive by polling (no webhook needed).
             import threading
