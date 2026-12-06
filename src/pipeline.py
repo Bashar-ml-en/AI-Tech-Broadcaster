@@ -822,6 +822,11 @@ Respond with ONLY a valid JSON object matching this schema:
     if learned_directives:
         rules_text = "\n".join(f"- {d}" for d in learned_directives)  # already ranked & capped
         prompt += f"\n\nLEARNED AUDIENCE REACH DIRECTIVES (Avoid past drop-off mistakes):\n{rules_text}\n"
+    try:
+        from src import lessons
+        prompt += lessons.prompt_block()
+    except Exception as les_err:  # noqa: BLE001 - lessons are an add-on, never a blocker
+        logger.debug("Lessons unavailable: %s", les_err)
 
     # Newsroom voice: the brand reports ON the labs; it never speaks AS a real person.
     from src.persona_manager import detect_persona
@@ -1462,8 +1467,13 @@ def _evaluate_and_dispatch_asset(
     # 1. Automated Pre-publish Quality Gate Evaluation
     gate_mode = os.getenv("QUALITY_GATE_MODE", "auto").strip().lower()
     gate_res = evaluate_quality_gate(post_record, source_text=source_text, media=media_refs)
-    from src import trace_store
+    from src import lessons, trace_store
     trace_store.record_gate(post_id, format_type, gate_res.get("checks") or [])
+    try:
+        lessons.record_use(post_id, lessons.take_pending())
+        lessons.score_post(post_id, gate_res.get("checks") or [])
+    except Exception as les_err:  # noqa: BLE001
+        logger.debug("Lesson scoring skipped: %s", les_err)
     if gate_res["decision"] == "block":
         reason = gate_res.get("reason") or "Quality gate check failed"
         # Hard invariants: never publish scams, duplicates, broken media, unofficial sources,
@@ -1474,6 +1484,10 @@ def _evaluate_and_dispatch_asset(
         )
         if gate_mode == "strict" or is_hard_violation:
             logger.warning("[Quality Gate] BLOCKED post #%s: %s", post_id, reason)
+            try:
+                lessons.learn_from_block(post_id, gate_res.get("checks") or [], post_record.get("headline", ""))
+            except Exception as les_err:  # noqa: BLE001
+                logger.debug("No lesson learned: %s", les_err)
             with sqlite3.connect(DATABASE_PATH) as conn:
                 conn.execute(
                     "UPDATE posts SET publish_status = 'blocked', last_error = ? WHERE id = ?",

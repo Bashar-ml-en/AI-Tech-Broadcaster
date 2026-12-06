@@ -98,6 +98,13 @@ def _latest_evaluation() -> Optional[Dict[str, Any]]:
             "findings": [f.get("text") for f in (perf.get("findings") or [])][:5]}
 
 
+def _weak_points() -> Dict[str, Any]:
+    from src.evaluators import weak_points
+    r = weak_points.evaluate()
+    return {"weakest": r["weakest"], "checks": r["checks"], "regressions": r["regressions"],
+            "llm": r["llm"], "funnel": r["funnel"]}
+
+
 def _next_due(state_data: Dict[str, Any], now: float) -> Dict[str, Any]:
     from src import scheduler
     iv = scheduler.intervals()
@@ -144,6 +151,8 @@ def build(state_data: Optional[Dict[str, Any]] = None, now: Optional[float] = No
         status["pace"] = _safe(growth.pace)
         status["evaluation"] = _safe(_latest_evaluation)
         status["last_live_post"] = _safe(_last_live_post)
+        status["weak_points"] = _safe(_weak_points)
+        status["golden"] = _safe(lambda: json.loads((ROOT / "storage" / "golden_status.json").read_text()))
     return status
 
 

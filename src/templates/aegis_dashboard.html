@@ -326,6 +326,13 @@
             <div class="mt-3 mb-1 font-medium">Daily evaluation</div><div id="live-eval" class="text-on-surface-variant">–</div>
           </div>
         </div>
+        <div class="mt-4 text-sm">
+          <div class="mb-1 font-medium">Weak points (7 days)</div>
+          <div id="live-weakest" class="text-on-surface-variant">–</div>
+          <ul id="live-checks" class="mt-1 space-y-1 text-on-surface-variant"></ul>
+          <div id="live-funnel" class="mt-1 text-xs text-on-surface-variant"></div>
+          <div id="live-golden" class="mt-1 text-xs text-on-surface-variant"></div>
+        </div>
       </section>
 
       <!-- ================================================================= -->
@@ -1869,6 +1876,18 @@
       }).join('');
       var lp = d.last_live_post;
       document.getElementById('live-last').innerHTML = lp && !lp.error ? (lp.link ? '<a class="underline" href="' + esc(lp.link) + '" target="_blank" rel="noopener">' + esc(lp.headline) + '</a>' : esc(lp.headline)) : 'None yet';
+      var wp = d.weak_points || {};
+      var wk = wp.weakest;
+      document.getElementById('live-weakest').innerHTML = wk ? ('⚠️ <b>' + esc(wk.what) + '</b>: ' + esc(wk.why)) : 'Nothing failing often';
+      document.getElementById('live-checks').innerHTML = (wp.checks || []).map(function (c) {
+        return '<li>' + esc(c.check) + ': fails ' + Math.round(c.fail_rate * 100) + '% of ' + esc(c.runs) + ' runs</li>';
+      }).join('');
+      var f = wp.funnel || {};
+      document.getElementById('live-funnel').textContent = f.created != null ?
+        ('Funnel: ' + f.created + ' written → ' + f.passed_gate + ' passed the gate → ' + f.published + ' published') : '';
+      var g = d.golden;
+      document.getElementById('live-golden').textContent = g && !g.error ?
+        ((g.ok ? '✅' : '❌') + ' Past-mistakes check (' + when(g.at) + '): ' + (g.summary || '')) : '';
       var ev = d.evaluation;
       document.getElementById('live-eval').textContent = ev && !ev.error ? (ev.day + ': performance ' + ev.performance + ', health ' + ev.health) : 'None yet';
     } catch (e) {

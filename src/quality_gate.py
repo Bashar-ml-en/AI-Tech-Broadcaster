@@ -403,6 +403,38 @@ DIRECTOR_MODEL = os.getenv("DIRECTOR_MODEL", "gemini-3.8-flash")
 THINKING_BUDGET = int(os.getenv("GEMINI_THINKING_BUDGET", "2048"))
 
 
+def _caption_claims(post_record: Dict[str, Any]) -> str:
+    """The Instagram caption's prose (no hashtags, source line or AI label): the text people read."""
+    try:
+        caps = json.loads(post_record.get("captions_json") or "{}") or {}
+    except (ValueError, TypeError):
+        return ""
+    text = caps.get("instagram") or caps.get("short_form") or ""
+    if not isinstance(text, str):
+        return ""
+    keep = [ln for ln in text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#") and not ln.strip().lower().startswith("source:")
+            and "ai-generated" not in ln.lower()]
+    return " ".join(keep)[:1500]
+
+
+def _norm_words(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def _quote_in_source(quote: str, source_text: str) -> bool:
+    """True when the judge's evidence quote really is in the source (word-level, punctuation ignored).
+    Short or empty quotes are not evidence; a 1-word slip is tolerated via an 80% contiguous match."""
+    q, src = _norm_words(quote), _norm_words(source_text)
+    words = q.split()
+    if len(words) < 4:
+        return False
+    if q in src:
+        return True
+    n = max(4, int(len(words) * 0.8))
+    return any(" ".join(words[i:i + n]) in src for i in range(len(words) - n + 1))
+
+
 def judge_resource_reality(
     post_record: Dict[str, Any],
     source_text: str,
@@ -419,6 +451,9 @@ def judge_resource_reality(
     hook = post_record.get("hook_narration", "")
     body = post_record.get("body_narration", "")
     claims = f"Headline: {headline}\nHook: {hook}\nBody: {body}"
+    caption = _caption_claims(post_record)
+    if caption:
+        claims += f"\nCaption (as posted): {caption}"
 
     from src import llm_client
     from src.source_engine import publisher_for_url
@@ -439,15 +474,23 @@ CANDIDATE BROADCAST CLAIMS:
 SOURCE URL: {url}
 {publisher_line}
 Score 0.0-10.0 (10 = every claim is directly supported; below 8 = anything unsupported).
+For each factual claim you accept (up to 5), copy the exact supporting sentence fragment from the
+PRIMARY SOURCE, word for word (8-25 words), into "evidence".
 Respond strictly with JSON:
 {{"reality_score": <number>, "grounded": <true|false>, "source_tier": "<string>",
-  "notes": "<one sentence>", "unsupported_claims": ["<claim>", ...]}}
+  "notes": "<one sentence>", "unsupported_claims": ["<claim>", ...],
+  "evidence": [{{"claim": "<claim>", "quote": "<exact words from the source>"}}, ...]}}
 """
         try:
             data = llm_client.generate_json(prompt, temperature=0.0, timeout=60.0, purpose="reality_judge",
                                             required_keys=("reality_score",))
             score = max(0.0, min(10.0, float(data["reality_score"])))
-            unsupported = data.get("unsupported_claims") or []
+            unsupported = list(data.get("unsupported_claims") or [])
+            # The judge must show its work: an evidence quote that is not in the source means the
+            # claim it backs is not actually supported (a judge hallucination, not a pass).
+            for ev in (data.get("evidence") or [])[:5]:
+                if isinstance(ev, dict) and ev.get("quote") and not _quote_in_source(str(ev["quote"]), source_text):
+                    unsupported.append(f"{ev.get('claim') or 'claim'} (quoted evidence not found in source)")
             if unsupported:
                 score = min(score, 7.0)
             return {

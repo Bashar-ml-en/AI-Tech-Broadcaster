@@ -30,6 +30,7 @@ import fcntl
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -114,6 +115,25 @@ def chrono_gate_allows(format_type: str, now_ts: float, last_ts: Optional[float]
 # ---------------------------------------------------------------------------
 # Persistent state
 # ---------------------------------------------------------------------------
+
+def run_golden_set() -> Dict[str, Any]:
+    """Replay the frozen past mistakes (tests/golden) against the running code and config.
+    Offline and LLM-free. The result is kept for the dashboard (storage/golden_status.json)."""
+    import subprocess
+    root = Path(__file__).resolve().parent.parent
+    try:
+        proc = subprocess.run([sys.executable, "-m", "pytest", "tests/golden", "-q", "-p", "no:cacheprovider"],
+                              cwd=root, capture_output=True, text=True, timeout=300)
+        lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+        out = {"ok": proc.returncode == 0, "summary": (lines[-1] if lines else proc.stderr[-300:]), "at": time.time()}
+    except Exception as exc:  # noqa: BLE001
+        out = {"ok": False, "summary": f"could not run: {exc}", "at": time.time()}
+    try:
+        (root / "storage" / "golden_status.json").write_text(json.dumps(out))
+    except OSError:
+        pass
+    return out
+
 
 def story_brief_earliest_hour_utc() -> int:
     """UTC hour after which the daily story brief may post.
@@ -355,6 +375,16 @@ class Scheduler:
         from src.evaluators import run_daily
         trace_store.prune()
         card = run_daily(notify=_env_true("EVALUATOR_SEND_TELEGRAM"))
+        try:
+            from src.evaluators import weak_points
+            weak_points.alert_if_needed(weak_points.evaluate())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Scheduler] weak-point check failed: %s", exc)
+        golden = run_golden_set()
+        if not golden.get("ok"):
+            from src import ops
+            ops.alert(f"Reach golden set FAILED: a past mistake is no longer caught.\n{golden.get('summary', '')}",
+                      key="golden_failed", min_gap_s=12 * 3600)
         return {"performance": (card.get("performance") or {}).get("grade"),
                 "health": (card.get("health") or {}).get("grade"), "report": card.get("report")}
 

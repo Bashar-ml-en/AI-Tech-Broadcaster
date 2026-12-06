@@ -187,6 +187,16 @@ def calls_today(now: Optional[float] = None) -> int:
         return 0
 
 
+EVAL_RESERVE_FOR_POSTS = 30  # eval calls stop when fewer than this many main calls are left
+
+
+def eval_call_limit() -> int:
+    try:
+        return max(0, int(os.getenv("LLM_EVAL_CALL_LIMIT", "30")))
+    except ValueError:
+        return 30
+
+
 def _take_budget(purpose: str) -> None:
     """Count one call against today's budget, or raise when the budget is spent."""
     limit = daily_call_limit()
@@ -200,11 +210,22 @@ def _take_budget(purpose: str) -> None:
         except (OSError, ValueError):
             data = {}
         used = int(data.get(day, 0))
-        if limit and used >= limit:
-            raise LLMQuotaExhausted(f"daily LLM budget of {limit} calls is used up ({purpose}); "
-                                    "raise LLM_DAILY_CALL_LIMIT to allow more")
-        data = {k: v for k, v in data.items() if k >= time.strftime("%Y-%m-%d", time.gmtime(time.time() - 7 * 86400))}
-        data[day] = used + 1
+        cutoff = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 7 * 86400))
+        data = {k: v for k, v in data.items() if k[:10] >= cutoff}
+        if purpose.startswith("eval:"):
+            # Evaluation/learning calls have their own small budget and never eat into posting:
+            # they stop once the day's main budget is nearly spent.
+            ekey, eused, elimit = f"{day}:eval", int(data.get(f"{day}:eval", 0)), eval_call_limit()
+            if eused >= elimit:
+                raise LLMQuotaExhausted(f"daily eval budget of {elimit} calls is used up ({purpose})")
+            if limit and used >= limit - EVAL_RESERVE_FOR_POSTS:
+                raise LLMQuotaExhausted(f"eval call skipped: the main budget is reserved for posting ({purpose})")
+            data[ekey] = eused + 1
+        else:
+            if limit and used >= limit:
+                raise LLMQuotaExhausted(f"daily LLM budget of {limit} calls is used up ({purpose}); "
+                                        "raise LLM_DAILY_CALL_LIMIT to allow more")
+            data[day] = used + 1
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(data))

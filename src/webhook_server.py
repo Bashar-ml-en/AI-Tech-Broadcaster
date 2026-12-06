@@ -902,6 +902,15 @@ def process_telegram_message(msg: Dict[str, Any]):
 
     lower = text.lower()
 
+    try:
+        from src import lessons
+        lesson_reply = lessons.telegram_command(text)
+    except Exception as les_err:  # noqa: BLE001
+        lesson_reply = f"Lessons unavailable: {les_err}"[:200] if lower.startswith(("/lessons", "/approve", "/reject", "/retire")) else None
+    if lesson_reply is not None:
+        reply(lesson_reply)
+        return
+
     if lower in ["/start", "/help"]:
         reply(
             f"👋 Hello {from_user}! AI Tech Broadcaster is active.\n\n"
@@ -911,7 +920,8 @@ def process_telegram_message(msg: Dict[str, Any]):
             "• /post: Immediately generate and dispatch a 7-slide Carousel Post\n"
             "• /reel: Immediately synthesize and dispatch a 9:16 Video Reel\n"
             "• /story: Immediately generate and dispatch a 3-slide Ephemeral Story\n"
-            "• /status: View current scheduler & sidecar status\n\n"
+            "• /status: View current scheduler & sidecar status\n"
+            "• /lessons: Lessons learned from blocked posts (/approve N, /reject N, /retire N)\n\n"
             "🔗 Direct URL Mode:\n"
             "Send any primary AI news URL (OpenAI, DeepMind, Anthropic, HuggingFace, etc.) to immediately turn it into a broadcast for @Eraof_Ai!"
         )
