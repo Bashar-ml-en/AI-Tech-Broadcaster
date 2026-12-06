@@ -425,14 +425,26 @@ def _norm_words(text: str) -> str:
 def _quote_in_source(quote: str, source_text: str) -> bool:
     """True when the judge's evidence quote really is in the source (word-level, punctuation ignored).
     Short or empty quotes are not evidence; a 1-word slip is tolerated via an 80% contiguous match."""
-    q, src = _norm_words(quote), _norm_words(source_text)
-    words = q.split()
-    if len(words) < 4:
+    src = _norm_words(source_text)
+    # Judges elide with "..." (e.g. two table cells): check each piece on its own.
+    pieces = [_norm_words(p) for p in re.split(r"\.\.\.+|…", quote or "")]
+    pieces = [p for p in pieces if p]
+    if not pieces or sum(len(p.split()) for p in pieces) < 4:
         return False
-    if q in src:
-        return True
-    n = max(4, int(len(words) * 0.8))
-    return any(" ".join(words[i:i + n]) in src for i in range(len(words) - n + 1))
+    vocab = set(src.split())
+    for q in pieces:
+        words = q.split()
+        if len(words) < 4:
+            # a short fragment (a number and its unit) only has to appear in the source at all
+            if not all(w in vocab for w in words):
+                return False
+            continue
+        if q in src:
+            continue
+        n = max(4, int(len(words) * 0.8))
+        if not any(" ".join(words[i:i + n]) in src for i in range(len(words) - n + 1)):
+            return False
+    return True
 
 
 def judge_resource_reality(

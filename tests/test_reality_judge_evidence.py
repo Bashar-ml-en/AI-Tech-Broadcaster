@@ -44,3 +44,13 @@ def test_fabricated_evidence_quote_caps_the_score(monkeypatch):
 def test_quote_matching_ignores_punctuation_and_case():
     assert quality_gate._quote_in_source("vibe uses Mistral Large 4, for long-horizon tasks", SOURCE)
     assert not quality_gate._quote_in_source("Vibe", SOURCE)
+
+
+def test_elided_quote_is_checked_piece_by_piece():
+    # Live false block (post 10720): the judge joined two table cells with "..." and a true post
+    # was capped at 7. Each piece must be in the source; an invented piece still fails.
+    table = "Params 1.46B (59.7% fewer) | Latency 7.1 s (2.4× faster) on a Raspberry Pi 5"
+    assert quality_gate._quote_in_source("1.46B (59.7% fewer)... 7.1 s (2.4× faster)", table)
+    assert quality_gate._quote_in_source("Params 1.46B … on a Raspberry Pi 5", table)
+    assert not quality_gate._quote_in_source("1.46B (59.7% fewer)... 9.9 s (5× faster)", table)
+    assert not quality_gate._quote_in_source("Params 1.46B ... runs on any phone without a GPU", table)
