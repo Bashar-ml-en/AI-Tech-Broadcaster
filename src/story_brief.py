@@ -46,17 +46,20 @@ def _trim_words(text: str, n: int = 25) -> str:
 
 
 def todays_items(now: Optional[float] = None, limit: int = 4) -> List[Dict[str, Any]]:
-    """Today's published reels/posts (UTC day), strongest first by curation score then recency."""
+    """Reels/posts published in the last STORY_BRIEF_WINDOW_HOURS (24), strongest first.
+    A rolling window, not the UTC calendar day: the brief posts in the audience's evening, and a
+    UTC day boundary in the middle of their day used to hide the morning's reel."""
     now = now or time.time()
-    day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+    hours = float(os.getenv("STORY_BRIEF_WINDOW_HOURS", "24"))
+    since = datetime.fromtimestamp(now - hours * 3600, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     try:
         with sqlite3.connect(_db()) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT id, source_url, headline, format_type, hook_narration, body_narration, call_to_action, "
                 "publish_status, post_payload, created_at FROM posts "
-                "WHERE format_type IN ('reel','post') AND substr(created_at,1,10) = ? ORDER BY id DESC",
-                (day,),
+                "WHERE format_type IN ('reel','post') AND created_at >= ? ORDER BY id DESC",
+                (since,),
             ).fetchall()
     except sqlite3.Error:
         return []
@@ -90,7 +93,7 @@ def _poll_for(item: Dict[str, Any]) -> Dict[str, str]:
 
 def build_brief(now: Optional[float] = None) -> Optional[Dict[str, Any]]:
     items = todays_items(now)
-    if len(items) < int(os.getenv("STORY_BRIEF_MIN_ITEMS", "2")):
+    if len(items) < int(os.getenv("STORY_BRIEF_MIN_ITEMS", "1")):
         return None
     reel = next((i for i in items if i["format"] == "reel"), None)
     return {

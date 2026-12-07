@@ -145,6 +145,8 @@ def build(state_data: Optional[Dict[str, Any]] = None, now: Optional[float] = No
         "recent_cycles": recent[-10:][::-1],
         "quota": _safe(lambda: _quota(now)),
         "next_due_s": _safe(lambda: _next_due(state_data, now)),
+        "format_status": {k: {"status": v.get("status"), "reason": v.get("reason"), "at": v.get("at")}
+                          for k, v in ((state_data or {}).get("format_status") or {}).items()},
     }
     if include_slow:
         from src import growth

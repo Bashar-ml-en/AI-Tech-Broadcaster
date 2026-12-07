@@ -327,6 +327,10 @@
           </div>
         </div>
         <div class="mt-4 text-sm">
+          <div class="mb-1 font-medium">Why each format did or didn't post</div>
+          <ul id="live-format-status" class="space-y-1 text-on-surface-variant"></ul>
+        </div>
+        <div class="mt-4 text-sm">
           <div class="mb-1 font-medium">Weak points (7 days)</div>
           <div id="live-weakest" class="text-on-surface-variant">–</div>
           <ul id="live-checks" class="mt-1 space-y-1 text-on-surface-variant"></ul>
@@ -1876,6 +1880,11 @@
       }).join('');
       var lp = d.last_live_post;
       document.getElementById('live-last').innerHTML = lp && !lp.error ? (lp.link ? '<a class="underline" href="' + esc(lp.link) + '" target="_blank" rel="noopener">' + esc(lp.headline) + '</a>' : esc(lp.headline)) : 'None yet';
+      var fs = d.format_status || {};
+      document.getElementById('live-format-status').innerHTML = Object.keys(fs).map(function (k) {
+        return '<li><b>' + esc(k) + '</b>: ' + esc(fs[k].status) + (fs[k].reason ? ' (' + esc(fs[k].reason) + ')' : '') +
+          (fs[k].at ? ' · ' + esc(when(fs[k].at)) : '') + '</li>';
+      }).join('') || '<li>–</li>';
       var wp = d.weak_points || {};
       var wk = wp.weakest;
       document.getElementById('live-weakest').innerHTML = wk ? ('⚠️ <b>' + esc(wk.what) + '</b>: ' + esc(wk.why)) : 'Nothing failing often';

@@ -89,11 +89,17 @@ def editorial_config() -> Dict[str, Any]:
 # 1. OBSERVE: read-only tools
 # ---------------------------------------------------------------------------
 
+_LAST_RADAR_OFFLINE = False
+
+
 def tool_radar(max_age_hours: float = 48.0, limit: int = 25) -> List[Dict[str, Any]]:
     """Fresh, uncovered official signals, best first."""
+    global _LAST_RADAR_OFFLINE
     from src import pipeline, source_engine
 
-    signals = source_engine.harvest(max_age_hours=max_age_hours).signals
+    harvest = source_engine.harvest(max_age_hours=max_age_hours)
+    _LAST_RADAR_OFFLINE = bool(getattr(harvest, "offline", False))
+    signals = harvest.signals
     out = []
     for s in signals:
         if pipeline.is_already_covered(s["url"], s["headline"]):
@@ -160,8 +166,10 @@ def tool_budget(now: Optional[float] = None) -> Dict[str, int]:
 
 
 def observe(now: Optional[float] = None) -> Dict[str, Any]:
+    radar = tool_radar()
     return {
-        "radar": tool_radar(),
+        "radar": radar,
+        "radar_offline": _LAST_RADAR_OFFLINE,
         "coverage": tool_recent_coverage(),
         "kpis": tool_kpis(),
         "policy": tool_experiment_policy(),
@@ -305,6 +313,12 @@ def validate_plan(raw: Dict[str, Any], obs: Dict[str, Any]) -> Dict[str, Any]:
 def make_plan(now: Optional[float] = None, obs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     now = now or time.time()
     obs = obs or observe(now)
+    if obs.get("radar_offline") and not obs["radar"]:
+        # Every news source failed: a plan built now would be empty and would veto every slot for
+        # its whole lifetime. Keep the current plan and let the scheduler retry soon.
+        logger.warning("[Brain] all news sources unreachable; plan not replaced (will retry).")
+        return {"mode": "offline", "slots": [], "rejected": [], "notes": "news sources unreachable",
+                "radar_size": 0}
     mode = "deterministic"
     raw: Dict[str, Any]
     if obs["radar"] and llm_client.is_configured():
@@ -323,6 +337,7 @@ def make_plan(now: Optional[float] = None, obs: Optional[Dict[str, Any]] = None)
         "generated_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
         "expires_at": now + ttl_h * 3600,
         "radar_size": len(obs["radar"]),
+        "radar_ok": not obs.get("radar_offline", False),
         "budget": obs["budget"],
     })
     save_plan(plan)

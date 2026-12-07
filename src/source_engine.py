@@ -671,6 +671,12 @@ class HarvestResult:
     def breaking(self) -> List[Dict[str, Any]]:
         return [s for s in self.signals if s.get("is_breaking")]
 
+    @property
+    def offline(self) -> bool:
+        """Every source failed (no network, e.g. a Mac waking for a minute from sleep): the empty
+        result says nothing about the news, so callers must not treat it as a quiet day."""
+        return bool(self.reports) and not any(r.ok for r in self.reports)
+
 
 def _env_true(name: str, default: str = "false") -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")

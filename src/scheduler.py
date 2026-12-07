@@ -116,6 +116,22 @@ def chrono_gate_allows(format_type: str, now_ts: float, last_ts: Optional[float]
 # Persistent state
 # ---------------------------------------------------------------------------
 
+NETWORK_PROBE_HOST = "generativelanguage.googleapis.com"
+
+
+def network_online(timeout: float = 4.0) -> bool:
+    """Can we reach the internet right now? A Mac waking for a minute from sleep has no network;
+    running jobs then only produces failures (and can trip the auto-pause). SCHEDULER_NETWORK_CHECK=false disables."""
+    if not _env_true("SCHEDULER_NETWORK_CHECK"):
+        return True
+    import socket
+    try:
+        socket.create_connection((os.getenv("NETWORK_PROBE_HOST", NETWORK_PROBE_HOST), 443), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
 def run_golden_set() -> Dict[str, Any]:
     """Replay the frozen past mistakes (tests/golden) against the running code and config.
     Offline and LLM-free. The result is kept for the dashboard (storage/golden_status.json)."""
@@ -331,7 +347,10 @@ class Scheduler:
                 res = self._run_cycle(fmt, now, candidates=[brain.candidate_from_slot(slot)])
                 brain.complete_slot(slot["index"], res)
                 return {**res, "planned": True}
-            if brain.load_plan(now) is not None:
+            plan = brain.load_plan(now)
+            # Only a plan built from a successful news fetch may veto a format. Plans from before
+            # this check (no "radar_ok") could have been built offline: they never veto.
+            if plan is not None and (plan.get("radar_ok") or int(plan.get("radar_size") or 0) > 0):
                 # The editor has a current plan with nothing for this format: publishing less
                 # beats filling the slot with weak stories. (Breaking news still uses the radar lane.)
                 return {"status": "editor_skipped", "reason": f"no {fmt} worth publishing in the current plan"}
@@ -413,6 +432,21 @@ class Scheduler:
             "cloud_sync": r2_storage.sync_state_to_cloud(),
         }
 
+    def _log_format_status(self, outcome: Dict[str, Any], now: float) -> None:
+        """Say why a format did or did not post (once per change, not every tick), and keep the latest
+        status per format in the state so the dashboard can show it."""
+        seen = self.state.data.setdefault("format_status", {})
+        for job in FORMATS + ("plan", "offline"):
+            res = outcome.get(job)
+            if not isinstance(res, dict):
+                continue
+            status = str(res.get("outcome") or res.get("status") or "?")
+            reason = str(res.get("reason") or res.get("error") or "")[:160]
+            key = f"{status}|{reason}"
+            if (seen.get(job) or {}).get("key") != key:
+                logger.info("[Scheduler] %s: %s%s", job, status, f" ({reason})" if reason else "")
+            seen[job] = {"key": key, "status": status, "reason": reason, "at": now}
+
     # -- tick --------------------------------------------------------------
     def tick(self, now: Optional[float] = None) -> Dict[str, Any]:
         now = now if now is not None else time.time()
@@ -442,13 +476,30 @@ class Scheduler:
         except Exception:  # noqa: BLE001 - a broken pause file must not stop data jobs
             pause_info = None
 
-        if pause_info:
+        online = network_online()
+        if not online:
+            # No network (usually the Mac waking briefly from sleep): skip every network job WITHOUT
+            # marking it as run, so it fires as soon as the network is back.
+            if not self.status.get("offline_since"):
+                self.status["offline_since"] = now
+                logger.warning("[Scheduler] no network: skipping planning, publishing and community jobs until it returns.")
+            outcome["offline"] = {"status": "offline", "since": self.status["offline_since"]}
+        elif self.status.pop("offline_since", None):
+            logger.info("[Scheduler] network is back; resuming jobs.")
+
+        if not online:
+            pass
+        elif pause_info:
             # Paused (manually or after repeated failures): no planning, rendering or publishing.
             outcome["paused"] = {"status": "paused", "reason": pause_info.get("reason")}
         else:
             # 0. Editor-in-chief plans the next hours before anything is published.
             if due("plan"):
                 guarded("plan", lambda: self.run_plan(now))
+                if (outcome.get("plan") or {}).get("status") == "offline":
+                    # Sources unreachable: try again in 10 minutes instead of in 6 hours.
+                    self.state.mark("plan", now - iv["plan"] + 600)
+                    self.state.save()
 
             # 1. Breaking-news fast lane first: speed matters most.
             if due("radar"):
@@ -462,10 +513,14 @@ class Scheduler:
                 elif reason.startswith("deferred_until_"):
                     outcome[fmt] = {"status": "deferred", "reason": reason}
 
-        # 3. Community + insights.
-        if due("engage"):
+        self._log_format_status(outcome, now)
+
+        # 3. Community + insights (they need the network too).
+        if not online:
+            pass
+        elif due("engage"):
             guarded("engage", self.run_engage)
-        if due("insights"):
+        if online and due("insights"):
             guarded("insights", self.run_insights)
         if due("review"):
             guarded("review", self.run_review)
