@@ -453,6 +453,17 @@ class Scheduler:
         iv = intervals()
         outcome: Dict[str, Any] = {}
 
+        # Another machine runs Reach (e.g. the server while this Mac is open): do nothing at all.
+        try:
+            from src import host_lease
+            may_run, holder = host_lease.check(now)
+        except Exception as exc:  # noqa: BLE001 - a lease bug must not stop a lone engine
+            logger.warning("[Scheduler] host lease check failed: %s", exc)
+            may_run, holder = True, None
+        if not may_run:
+            self.status["last_tick"] = now
+            return {"standby": {"status": "standby", "holder": (holder or {}).get("host")}}
+
         def due(job: str) -> bool:
             last = self.state.last(job)
             return last is None or now - last >= iv[job]
@@ -599,12 +610,20 @@ def run_forever(tick_seconds: float = 10.0) -> None:
     """Blocking scheduler loop for CLI / launchd. Exits if another scheduler is running."""
     global SCHEDULER
     acquire_instance_lock()
+    if threading.current_thread() is threading.main_thread():
+        # launchd/systemd stop with SIGTERM: finish the tick and release the host lease cleanly.
+        import signal
+        signal.signal(signal.SIGTERM, lambda *_: _stop.set())
     SCHEDULER = Scheduler()
     SCHEDULER.stagger_first_run()
     logger.info("[Scheduler] started (pid %s). Intervals: %s Caps: %s", os.getpid(), intervals(), daily_caps())
-    while not _stop.is_set():
-        SCHEDULER.tick()
-        _stop.wait(tick_seconds)
+    try:
+        while not _stop.is_set():
+            SCHEDULER.tick()
+            _stop.wait(tick_seconds)
+    finally:
+        from src import host_lease
+        host_lease.release()
 
 
 def start_background(tick_seconds: float = 10.0) -> bool:

@@ -1066,6 +1066,14 @@ def telegram_polling_worker():
 
     while True:
         try:
+            from src import host_lease
+            if not host_lease.holding():
+                # Another machine runs Reach and answers Telegram; polling here would steal its updates.
+                time.sleep(10)
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
             params = {"timeout": 15, "offset": last_offset + 1}
             with httpx.Client(timeout=25.0) as client:

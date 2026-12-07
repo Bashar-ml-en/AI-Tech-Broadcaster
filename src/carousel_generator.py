@@ -45,6 +45,9 @@ def get_font(size: int, bold: bool = False):
         "segoeuib.ttf" if bold else "segoeui.ttf",
         "arialbd.ttf" if bold else "arial.ttf",
         "calibrib.ttf" if bold else "calibri.ttf",
+        # Linux server: Liberation Sans has Arial's metrics, so layouts match the Mac (apt: fonts-liberation).
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold
+        else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
     for fn in font_names:
@@ -590,6 +593,8 @@ def _mono_font(size: int, bold: bool = False):
     for fn, idx in (("/System/Library/Fonts/Menlo.ttc", 1 if bold else 0),
                     ("/System/Library/Fonts/Supplemental/Courier New Bold.ttf" if bold
                      else "/System/Library/Fonts/Supplemental/Courier New.ttf", 0),
+                    ("/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf" if bold
+                     else "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 0),
                     ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf" if bold
                      else "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0)):
         try:

@@ -1,0 +1,27 @@
+# systemd unit for the Reach engine on the always-on server.
+# Installed by deploy/setup_server.sh to /etc/systemd/system/reach.service
+[Unit]
+Description=Reach (AI Tech Broadcaster) engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=reach
+WorkingDirectory=/home/reach/reach
+ExecStart=/home/reach/reach/.venv/bin/python /home/reach/reach/manage.py run
+# This machine's name in the cross-host lease (src/host_lease.py). The Mac uses its hostname.
+Environment=REACH_HOST_ID=oracle
+Environment=TZ=UTC
+Environment=PYTHONUNBUFFERED=1
+# Ubuntu's ffmpeg (ARM build) for imageio-ffmpeg.
+Environment=IMAGEIO_FFMPEG_EXE=/usr/bin/ffmpeg
+Restart=always
+RestartSec=20
+# Give a running render time to finish and the lease time to be released on stop.
+TimeoutStopSec=60
+StandardOutput=append:/home/reach/reach/storage/logs/service_stdout.log
+StandardError=append:/home/reach/reach/storage/logs/service_stderr.log
+
+[Install]
+WantedBy=multi-user.target

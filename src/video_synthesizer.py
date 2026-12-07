@@ -49,6 +49,10 @@ def get_font(size: int, bold: bool = False):
         "segoeuib.ttf" if bold else "segoeui.ttf",
         "arialbd.ttf" if bold else "arial.ttf",
         "calibrib.ttf" if bold else "calibri.ttf",
+        # Linux server (apt: fonts-liberation): Arial metrics, so text fits the same boxes.
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold
+        else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
     for fn in font_names:
         try:
