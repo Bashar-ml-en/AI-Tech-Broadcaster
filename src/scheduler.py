@@ -486,6 +486,7 @@ class Scheduler:
             outcome["offline"] = {"status": "offline", "since": self.status["offline_since"]}
         elif self.status.pop("offline_since", None):
             logger.info("[Scheduler] network is back; resuming jobs.")
+            (self.state.data.get("format_status") or {}).pop("offline", None)
 
         if not online:
             pass
