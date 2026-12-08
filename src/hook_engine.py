@@ -69,8 +69,20 @@ def hook_problems(hook: str, grounded: List[str]) -> List[str]:
     return problems
 
 
+def _patterns_for(script: Dict[str, Any]) -> Dict[str, str]:
+    """The proven patterns, plus `audience_question` when the editor paired a real viewer question."""
+    patterns = dict(HOOK_PATTERNS)
+    q = script.get("audience_question")
+    text = str((q or {}).get("text") or "").strip() if isinstance(q, dict) else ""
+    if text:
+        patterns["audience_question"] = (
+            f"Open with this REAL question viewers are asking, in short plain words (keep its meaning): "
+            f"\"{text}\" -- then hint at the answer using only facts from SOURCE.")
+    return patterns
+
+
 def _generate(script: Dict[str, Any], source: str, fmt: str, n: int) -> List[Dict[str, str]]:
-    patterns = "\n".join(f"- {k}: {v}" for k, v in HOOK_PATTERNS.items())
+    patterns = "\n".join(f"- {k}: {v}" for k, v in _patterns_for(script).items())
     prompt = f"""Write {n} different opening hooks for a {fmt} about this AI update.
 Each hook is the first line a viewer reads/hears (5-16 words). Use ONLY facts from SOURCE and FACTS.
 Report in the third person; never speak as the company or any person. No clichés, no hype words.
@@ -175,6 +187,7 @@ def improve_hook(script: Dict[str, Any], source_text: str, fmt: str = "reel",
     if not llm_client.is_configured() or os.getenv("ENABLE_HOOK_ENGINE", "true").lower() not in ("1", "true", "yes", "on"):
         return script
     n = n or int(os.getenv("HOOK_VARIANTS", "6"))
+    n = max(n, len(_patterns_for(script)))  # room for every pattern, incl. a paired audience question
     grounded = [source_text or "", *(str(script.get(k, "")) for k in
                 ("title", "technical_mechanism", "engineering_implication", "benchmark_or_proof"))]
     original = str(script.get("core_hook", "")).strip()

@@ -817,6 +817,10 @@ Respond with ONLY a valid JSON object matching this schema:
     if editorial_angle:
         prompt += (f"\n\nEDITORIAL ANGLE (from the editor-in-chief; emphasise this, using ONLY facts in CONTENT):\n"
                    f"{editorial_angle}\n")
+    audience_question = candidate.get("audience_question") or None
+    if isinstance(audience_question, dict) and str(audience_question.get("text") or "").strip():
+        from src import audience_questions
+        prompt += audience_questions.prompt_block(audience_question)
 
     learned_directives = get_active_learned_rules()
     if learned_directives:
@@ -850,6 +854,8 @@ Respond with ONLY a valid JSON object matching this schema:
             purpose=f"scriptwriter:{fmt}",
         )
         script = _revise_for_fidelity(script, prompt, raw_content, f"{headline}\n{publisher}", script_keys, fmt)
+        if isinstance(audience_question, dict) and audience_question.get("text"):
+            script["audience_question"] = dict(audience_question)
         from src import hook_engine
         return hook_engine.improve_hook(script, raw_content, fmt="carousel" if fmt in ("post", "posts", "carousel") else fmt)
     except (llm_client.LLMUnavailable, llm_client.LLMError) as e:

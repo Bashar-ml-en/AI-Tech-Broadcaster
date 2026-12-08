@@ -72,6 +72,8 @@ def _isolate_runtime_state(tmp_path, monkeypatch):
     monkeypatch.setenv("LIVE_STATUS_PATH", str(tmp_path / "live_status.json"))
     monkeypatch.setenv("SCHEDULER_NETWORK_CHECK", "false")  # tests have no network; offline mode has its own tests
     monkeypatch.setenv("HOST_LEASE", "false")  # no R2 in tests; the lease has its own tests
+    monkeypatch.setenv("ENABLE_AUDIENCE_QUESTIONS", "false")  # no network in tests; own tests enable it
+    monkeypatch.setenv("AUDIENCE_QUESTIONS_PATH", str(tmp_path / "audience_questions.json"))
     monkeypatch.setenv("TRACE_DB_PATH", str(tmp_path / "traces.db"))
     monkeypatch.delenv("HEALTHCHECK_URL", raising=False)
     monkeypatch.delenv("DASHBOARD_TOKEN", raising=False)

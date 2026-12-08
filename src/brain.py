@@ -165,10 +165,21 @@ def tool_budget(now: Optional[float] = None) -> Dict[str, int]:
     return {f: max(0, min(caps[f] - st.count(f, now), remaining_total)) for f in FORMATS} | {"total": remaining_total}
 
 
+def tool_audience_questions(now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Real questions people are asking about AI (our comments first, then Hacker News)."""
+    try:
+        from src import audience_questions
+        return audience_questions.gather(now)
+    except Exception as exc:  # noqa: BLE001 - an add-on, never a blocker
+        logger.warning("[Brain] audience questions unavailable: %s", exc)
+        return []
+
+
 def observe(now: Optional[float] = None) -> Dict[str, Any]:
     radar = tool_radar()
     return {
         "radar": radar,
+        "questions": tool_audience_questions(now),
         "radar_offline": _LAST_RADAR_OFFLINE,
         "coverage": tool_recent_coverage(),
         "kpis": tool_kpis(),
@@ -192,6 +203,10 @@ def _compact_radar(radar: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _compact_questions(questions: List[Dict[str, Any]]) -> str:
+    return "\n".join(f"[Q{i}] ({q.get('source')}) {q.get('text')}" for i, q in enumerate(questions)) or "(none)"
+
+
 def _llm_plan(obs: Dict[str, Any]) -> Dict[str, Any]:
     ed = obs["editorial"]
     kpis = obs["kpis"]
@@ -209,6 +224,9 @@ Choose today's content from the RADAR (official sources, freshest first). Rules:
 - Do not repeat anything in RECENT COVERAGE.
 - angle = one sentence telling the scriptwriter what to emphasise for viewers. Use only facts in the radar item; no new numbers.
 - Use KPIs and experiment results to bias formats/angles that perform, but keep exploring.
+- AUDIENCE QUESTIONS are real questions people are asking. When a radar story genuinely answers one,
+  set "question_index" on that slot: the reel will open on the viewer's own question. Use each question
+  at most once, prefer reels, and never force a match (null when nothing fits).
 
 RECENT COVERAGE (last 7 days):
 {coverage}
@@ -219,11 +237,14 @@ KPIs (last 7 days vs previous):
 EXPERIMENT POLICY:
 {policy_brief}
 
+AUDIENCE QUESTIONS:
+{_compact_questions(obs.get('questions') or [])}
+
 RADAR:
 {_compact_radar(obs['radar'])}
 
 Respond with JSON:
-{{"slots": [{{"story_index": <int>, "format": "reel|post|story", "angle": "<sentence>", "priority": <1-5>, "why": "<short>"}}],
+{{"slots": [{{"story_index": <int>, "format": "reel|post|story", "angle": "<sentence>", "priority": <1-5>, "why": "<short>", "question_index": <int or null>}}],
   "skipped": [{{"story_index": <int>, "reason": "<short>"}}],
   "notes": "<2 sentences: today's editorial focus>"}}"""
     return llm_client.generate_json(prompt, temperature=0.4, timeout=90.0, purpose="brain_plan",
@@ -262,6 +283,8 @@ def validate_plan(raw: Dict[str, Any], obs: Dict[str, Any]) -> Dict[str, Any]:
             budget[f] = min(budget.get(f, 0), int(targets[f]))
     per_org: Counter = Counter()
     used_idx: set = set()
+    questions = obs.get("questions") or []
+    used_q: set = set()
     accepted, rejected = [], []
 
     slots = sorted(raw.get("slots") or [], key=lambda s: int(s.get("priority", 3) or 3))
@@ -297,13 +320,39 @@ def validate_plan(raw: Dict[str, Any], obs: Dict[str, Any]) -> Dict[str, Any]:
         per_org[org] += 1
         budget[fmt] -= 1
         budget["total"] -= 1
+        question = _paired_question(slot, story, questions, used_q)
         accepted.append({
             "format": fmt, "angle": angle, "why": str(slot.get("why") or "")[:200],
+            "audience_question": question,
             "story": {k: story.get(k) for k in ("tier", "source_name", "headline", "url", "summary", "org",
                                                  "category", "signal_type", "score", "published_at")},
             "status": "pending", "post_id": None,
         })
     return {"slots": accepted, "rejected": rejected, "notes": str(raw.get("notes") or "")[:400]}
+
+
+def _paired_question(slot: Dict[str, Any], story: Dict[str, Any], questions: List[Dict[str, Any]],
+                     used: set) -> Optional[Dict[str, Any]]:
+    """The audience question the editor paired with this slot, if it is real, unused and on topic.
+    A bad pairing drops the question, never the slot."""
+    from src import audience_questions
+
+    qi = slot.get("question_index")
+    if qi is None or qi == "":
+        return None
+    try:
+        qi = int(qi)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= qi < len(questions)) or qi in used:
+        return None
+    q = questions[qi]
+    if not audience_questions.question_matches_story(q.get("text", ""), story):
+        logger.info("[Brain] dropped question pairing (no shared topic): %r -> %r",
+                    q.get("text"), story.get("headline"))
+        return None
+    used.add(qi)
+    return {k: q.get(k) for k in ("text", "source", "url")}
 
 
 # ---------------------------------------------------------------------------
@@ -419,6 +468,8 @@ def _transient_failure(result: Dict[str, Any]) -> bool:
 def candidate_from_slot(slot: Dict[str, Any]) -> Dict[str, Any]:
     cand = dict(slot["story"])
     cand["editorial_angle"] = slot.get("angle") or ""
+    if slot.get("audience_question"):
+        cand["audience_question"] = slot["audience_question"]
     cand["source_category"] = cand.get("category")
     return cand
 
