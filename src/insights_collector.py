@@ -244,6 +244,9 @@ def apply_metrics_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_post_metrics_collected_at "
         "ON post_metrics(collected_at);"
     )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(post_metrics)").fetchall()}
+    if "skip_rate" not in cols:  # % of viewers who swiped away in the first seconds (reels)
+        conn.execute("ALTER TABLE post_metrics ADD COLUMN skip_rate REAL")
 
 
 def ensure_metrics_schema(db_path: Optional[Path] = None) -> Path:
@@ -294,7 +297,9 @@ def _instagram_insights_via_composio(media_id: str) -> Optional[Dict[str, Any]]:
         "shares": _to_int(m.get("shares")),
         "saves": _to_int(m.get("saved")),
         "reach": _to_int(m.get("reach")),
-        "avg_watch_sec": 0.0,
+        # Instagram reports watch time in milliseconds.
+        "avg_watch_sec": round(_to_float(m.get("ig_reels_avg_watch_time")) / 1000.0, 2),
+        "skip_rate": round(_to_float(m.get("reels_skip_rate")), 2) if m.get("reels_skip_rate") is not None else None,
         "data_source": "real",
     }
 
@@ -1096,9 +1101,10 @@ def collect_recent_insights(
                             post_id, platform, remote_id, collected_at,
                             views, likes, comments, shares, saves, reach,
                             avg_watch_sec, posted_hour_utc, weekday, style,
-                            format_type, data_source
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'real')
+                            format_type, skip_rate, data_source
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'real')
                         ON CONFLICT(post_id, platform, collected_at) DO UPDATE SET
+                            skip_rate = excluded.skip_rate,
                             remote_id = excluded.remote_id,
                             views = excluded.views,
                             likes = excluded.likes,
@@ -1129,6 +1135,7 @@ def collect_recent_insights(
                             weekday,
                             style,
                             fmt,
+                            metrics.get("skip_rate"),
                         ),
                     )
                     summary["metrics_written"] += 1

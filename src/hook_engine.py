@@ -113,8 +113,9 @@ def _judge(candidates: List[Dict[str, str]], script: Dict[str, Any], fmt: str) -
     prompt = f"""You are a strict short-form editor for an AI news channel. Format: {fmt}.
 Story: {script.get('title', '')}
 
-Score each hook 0-10 on: would a developer scrolling fast STOP (scroll_stop), is it concrete
-and specific (specificity), and is it strictly true to the story with no exaggeration (truth).
+Score each hook 0-10 on: would a tech viewer scrolling fast STOP and understand it in 1.5 seconds
+(scroll_stop: plain words win; a wall of model codes or acronyms like "FP8 QSA" loses them), is it
+concrete and specific (specificity), and is it strictly true to the story with no exaggeration (truth).
 Overall = scroll_stop*0.45 + specificity*0.25 + truth*0.30, and any hook with truth < 8 gets overall <= 4.
 
 HOOKS:
@@ -202,6 +203,10 @@ def improve_hook(script: Dict[str, Any], source_text: str, fmt: str = "reel",
             script["hook_variants"] = rejected
             return script
         scores = _judge(valid, script, fmt)
+        # Measured 2026-12-08: the jargon hook ("...Qwen4Exp Blackwell FP8 QSA") lost 89% of viewers in
+        # the first seconds vs 63% for a plain one. Two or more unexplained codes cost the hook 2 points.
+        from src.evaluators.reel_postmortem import jargon_terms
+        scores = [sc - 2.0 if len(jargon_terms(c["text"])) >= 2 else sc for c, sc in zip(valid, scores)]
         ranked = sorted(zip(valid, scores), key=lambda x: x[1], reverse=True)
         min_score = float(os.getenv("HOOK_MIN_SCORE", "6.5"))
         best, best_score, selection = _select_variant(ranked, min_score)

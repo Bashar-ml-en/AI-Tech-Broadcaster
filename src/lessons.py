@@ -118,6 +118,33 @@ def learn_from_block(post_id: Optional[int], checks: List[Dict[str, Any]], headl
     return touched
 
 
+def propose(text: str, source: str, evidence: str = "", notify: bool = True) -> Optional[int]:
+    """Add a lesson from any evaluator (e.g. the reel post-mortem). A near-duplicate of a lesson
+    that is proposed or active is reinforced instead. Returns the lesson id, or None on error."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        with _conn() as conn:
+            rows = conn.execute("SELECT id, text FROM lessons WHERE status IN ('proposed','active')").fetchall()
+            dup = next((lid for lid, t in rows if _similar(t, text) >= SIMILAR), None)
+            if dup:
+                conn.execute("UPDATE lessons SET seen = seen + 1 WHERE id = ?", (dup,))
+                return dup
+            status = "active" if os.getenv("LESSONS_AUTO_APPROVE", "").strip().lower() in ("1", "true", "yes") \
+                else "proposed"
+            cur = conn.execute(
+                "INSERT INTO lessons (created_at, text, source, evidence, status) VALUES (?,?,?,?,?)",
+                (time.time(), text, source, evidence[:300], status))
+            lid = cur.lastrowid
+    except sqlite3.Error as exc:
+        logger.warning("[Lessons] could not save lesson: %s", exc)
+        return None
+    if notify and status == "proposed":
+        _notify_proposed(lid, text, source)
+    return lid
+
+
 def _notify_proposed(lesson_id: int, text: str, check: str) -> None:
     try:
         from src import ops

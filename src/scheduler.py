@@ -104,7 +104,11 @@ def chrono_gate_allows(format_type: str, now_ts: float, last_ts: Optional[float]
             return True, "peak_window"
         nxt = next_slot(platforms[0], format_type=format_type, now=now_dt)
         max_defer_sec = max(min_interval_sec * 4, 4 * 3600)
-        if last_ts is not None and (now_ts - last_ts) >= max_defer_sec:
+        # Fall back to an off-peak post only when the next peak window is far away: a reel at
+        # 16:00 when the 19:00 peak is 3 hours off wastes the post (the fallback used to fire then).
+        wait_s = (nxt - now_dt).total_seconds()
+        far = wait_s > _env_int("CHRONO_MAX_WAIT_HOURS", 6) * 3600
+        if last_ts is not None and (now_ts - last_ts) >= max_defer_sec and far:
             return True, f"max_defer_fallback(next_slot={nxt.isoformat()})"
         return False, f"deferred_until_{nxt.isoformat()}"
     except Exception as exc:  # chrono is an optimisation; never block publishing on it
@@ -440,12 +444,18 @@ class Scheduler:
     def run_insights() -> Dict[str, Any]:
         from src import insights_collector, r2_storage, repair_engine
 
-        return {
+        out = {
             "insights": insights_collector.collect_recent_insights(),
             "followers": _snapshot_followers(),
             "repair": repair_engine.run_repair_cycle(),
-            "cloud_sync": r2_storage.sync_state_to_cloud(),
         }
+        try:  # fresh metrics are in: explain every reel that just turned 24 h / 72 h old
+            from src.evaluators import reel_postmortem
+            out["postmortem"] = reel_postmortem.run()
+        except Exception as exc:  # noqa: BLE001 - analysis never blocks the insights job
+            out["postmortem"] = {"status": "error", "error": str(exc)[:200]}
+        out["cloud_sync"] = r2_storage.sync_state_to_cloud()
+        return out
 
     def _log_format_status(self, outcome: Dict[str, Any], now: float) -> None:
         """Say why a format did or did not post (once per change, not every tick), and keep the latest

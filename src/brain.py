@@ -203,6 +203,14 @@ def _compact_radar(radar: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _reel_lessons() -> str:
+    try:
+        from src.evaluators import reel_postmortem
+        return reel_postmortem.planner_brief() or "(no reel analysed yet)"
+    except Exception:  # noqa: BLE001
+        return "(unavailable)"
+
+
 def _compact_questions(questions: List[Dict[str, Any]]) -> str:
     return "\n".join(f"[Q{i}] ({q.get('source')}) {q.get('text')}" for i, q in enumerate(questions)) or "(none)"
 
@@ -230,6 +238,10 @@ Choose today's content from the RADAR (official sources, freshest first). Rules:
 
 RECENT COVERAGE (last 7 days):
 {coverage}
+
+WHAT OUR RECENT REELS TAUGHT US (same-age views, skip rate = viewers lost in the first seconds):
+{_reel_lessons()}
+Prefer stories a broad builder audience feels; for niche infrastructure news, choose an angle about the result.
 
 KPIs (last 7 days vs previous):
 {kpi_brief}

@@ -245,9 +245,19 @@ def _publish_story(c: Any, frames: List[str], start: float, urls: Optional[Dict[
 POST_METRICS = ["views", "reach", "likes", "comments", "shares", "saved", "total_interactions"]
 
 
+# Reel-only retention metrics: avg watch (ms), total watch (ms), % of viewers who swiped away in the
+# first seconds. Instagram rejects them for photos/carousels, so those fall back to POST_METRICS.
+REEL_METRICS = ["ig_reels_avg_watch_time", "ig_reels_video_view_total_time", "reels_skip_rate"]
+
+
 def fetch_media_insights(media_id: str, client: Any = None) -> Dict[str, Any]:
     """Lifetime metrics for one post as {metric: value}; missing metrics are omitted."""
-    data = _client(client).execute("INSTAGRAM_GET_IG_MEDIA_INSIGHTS", {"ig_media_id": str(media_id), "metric": POST_METRICS})
+    c = _client(client)
+    try:
+        data = c.execute("INSTAGRAM_GET_IG_MEDIA_INSIGHTS",
+                         {"ig_media_id": str(media_id), "metric": POST_METRICS + REEL_METRICS})
+    except Exception:  # noqa: BLE001 - not a reel: retention metrics are invalid for it
+        data = c.execute("INSTAGRAM_GET_IG_MEDIA_INSIGHTS", {"ig_media_id": str(media_id), "metric": POST_METRICS})
     out: Dict[str, Any] = {}
     for m in data.get("data") or []:
         vals = m.get("values") or []
