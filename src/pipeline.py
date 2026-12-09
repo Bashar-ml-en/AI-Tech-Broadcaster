@@ -711,6 +711,64 @@ def _revise_for_fidelity(script: Dict[str, Any], prompt: str, raw_content: str, 
     return revised
 
 
+def _script_as_record(script: Dict[str, Any], url: str) -> Dict[str, Any]:
+    body = " ".join(str(script.get(k) or "") for k in ("technical_mechanism", "engineering_implication",
+                                                         "benchmark_or_proof", "send_line"))
+    return {"headline": script.get("title", ""), "hook_narration": script.get("core_hook", ""),
+            "body_narration": body, "call_to_action": script.get("forward_question", ""), "source_url": url}
+
+
+def _prejudge_and_repair(script: Dict[str, Any], prompt: str, raw_content: str, url: str,
+                         script_keys: tuple, fmt: str) -> Dict[str, Any]:
+    """Run the fact-check judge on the SCRIPT before anything is rendered. If it finds unsupported
+    claims, rewrite once removing exactly those, and keep the rewrite only if the judge scores it
+    higher. The full quality gate still runs after rendering; nothing here lowers it.
+
+    2026-12-08: reel 10723 was rendered, then blocked for two words ('real-time', 'VRAM') the
+    source never said. Fixing the script first saves the reel and a 6-minute render.
+    PREGATE_FACT_CHECK=false turns this off."""
+    if os.getenv("PREGATE_FACT_CHECK", "true").strip().lower() not in ("1", "true", "yes", "on"):
+        return script
+    if fmt not in ("reel", "video", "general", "post", "posts", "carousel") or not llm_client.is_configured():
+        return script
+    from src.quality_gate import SUPER_QUALITY_THRESHOLD, judge_resource_reality
+    try:
+        first = judge_resource_reality(_script_as_record(script, url), raw_content, url)
+    except Exception as exc:  # noqa: BLE001 - the real gate still runs later
+        logger.warning("[Script] pre-render fact check skipped: %s", exc)
+        return script
+    if first["score"] >= SUPER_QUALITY_THRESHOLD:
+        script["prejudge_score"] = first["score"]
+        return script
+    problems = list(first.get("details") or []) or [first.get("notes") or "unsupported claims"]
+    logger.info("[Script] pre-render fact check %.1f; one rewrite to remove: %s", first["score"], "; ".join(problems))
+    revise = (prompt + "\n\nYOUR PREVIOUS DRAFT:\n" + json.dumps(script, ensure_ascii=False, default=str)
+              + "\n\nA FACT CHECKER FOUND THESE CLAIMS ARE NOT IN CONTENT. Remove or reword each so it says only "
+              + "what CONTENT says; keep everything else, including the hook if it is supported:\n"
+              + "\n".join(f"- {x}" for x in problems) + "\nReturn the full corrected JSON object.")
+    try:
+        revised = llm_client.generate_json(
+            revise, system="You are the Era of AI news desk. You report on AI labs in the third person. "
+                           "Output strictly valid JSON.",
+            temperature=0.1, required_keys=script_keys, purpose=f"scriptwriter_repair:{fmt}")
+        for k in ("hook_variants", "hook_pattern", "hook_score", "hook_selection", "audience_question"):
+            if k in script and k not in revised:
+                revised[k] = script[k]
+        second = judge_resource_reality(_script_as_record(revised, url), raw_content, url)
+    except (llm_client.LLMUnavailable, llm_client.LLMError) as exc:
+        logger.warning("[Script] repair rewrite failed (%s); keeping the draft for the gate", exc)
+        return script
+    if second["score"] > first["score"]:
+        logger.info("[Script] repair raised the fact score %.1f -> %.1f", first["score"], second["score"])
+        revised["prejudge_score"] = second["score"]
+        revised["prejudge_repaired"] = True
+        return revised
+    logger.info("[Script] repair did not help (%.1f -> %.1f); keeping the draft for the gate",
+                first["score"], second["score"])
+    script["prejudge_score"] = first["score"]
+    return script
+
+
 def generate_canonical_script(candidate: Dict[str, Any], raw_content: str, format_target: str = "general") -> Dict[str, Any]:
     """
     Agent Step 2: SCRIPTWRITER
@@ -857,7 +915,8 @@ Respond with ONLY a valid JSON object matching this schema:
         if isinstance(audience_question, dict) and audience_question.get("text"):
             script["audience_question"] = dict(audience_question)
         from src import hook_engine
-        return hook_engine.improve_hook(script, raw_content, fmt="carousel" if fmt in ("post", "posts", "carousel") else fmt)
+        script = hook_engine.improve_hook(script, raw_content, fmt="carousel" if fmt in ("post", "posts", "carousel") else fmt)
+        return _prejudge_and_repair(script, prompt, raw_content, url, script_keys, fmt)
     except (llm_client.LLMUnavailable, llm_client.LLMError) as e:
         if not llm_client.allow_template_fallback():
             # Fail closed: no LLM-grounded script means nothing gets published.
