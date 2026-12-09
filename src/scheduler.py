@@ -366,11 +366,26 @@ class Scheduler:
             return {"status": "waiting", "reason": f"brief posts after {earliest}:00 UTC"}
         from src import story_brief
 
+        # A blocked brief is retried only when its content changed (a new reel was published),
+        # at most STORY_BRIEF_MAX_ATTEMPTS a day: re-rendering the same recap every 15 minutes
+        # produced the same block and a new Telegram alert each time (2026-12-08).
+        tries = self.state.data.setdefault("story_brief_tries", {})
+        today = tries.get(day) or {"n": 0, "sig": None}
+        sig = ",".join(str(i["post_id"]) for i in story_brief.todays_items(now))
+        if today["n"] >= _env_int("STORY_BRIEF_MAX_ATTEMPTS", 2):
+            return {"status": "gave_up_today", "reason": f"{today['n']} blocked attempts today"}
+        if today["n"] and today.get("sig") == sig:
+            return {"status": "waiting", "reason": "brief was blocked; retrying once a new reel is published"}
         res = story_brief.run_daily_brief(now)
         from src import ops
-        if ops.cycle_outcome(res) == "published":
+        outcome = ops.cycle_outcome(res)
+        if outcome == "published":
             self.state.data["story_brief_day"] = day
             self.state.bump("story", now)
+        elif outcome in ("blocked", "failed"):
+            tries[day] = {"n": today["n"] + 1, "sig": sig}
+            for old_day in [d for d in tries if d != day]:
+                tries.pop(old_day, None)
         return res
 
     @staticmethod

@@ -1456,10 +1456,12 @@ def _evaluate_and_dispatch_asset(
     captions: Dict[str, Any],
     media_refs: List[MediaRef],
     source_text: str,
-    target_chats: List[Any]
+    target_chats: List[Any],
+    deck_type: str = "",
 ) -> DispatchResult:
     """Pre-publish quality gate check followed by omnichannel autonomous dispatch."""
     post_record = {
+        "deck_type": deck_type,
         "id": post_id,
         "source_url": source_url,
         "headline": headline,

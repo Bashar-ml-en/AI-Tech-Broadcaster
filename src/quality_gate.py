@@ -548,6 +548,40 @@ Respond strictly with JSON:
     }
 
 
+def _judge_daily_brief(headline: str, hook: str, body: str, cta: str) -> JudgeBreakdown:
+    """A daily Story brief is a 4-frame recap of reels that already passed the gate. It is judged on
+    what a recap must do (clear, faithful, a poll worth tapping), not on reel hook/depth: the reel
+    rubric scored 10722 'Depth 5' and blocked a correct recap."""
+    from src import llm_client
+    prompt = f"""You are the editor of a daily Instagram Story recap for an AI news channel.
+The Story recaps today's already-published reels in 4 frames; it is NOT meant to explain deeply.
+
+Headline: {headline}
+Top line: {hook}
+Recap text: {body}
+Call to action: {cta}
+
+Score each 0.0-10.0:
+- clarity: can a tech viewer understand each item in 2 seconds? (jargon walls score low)
+- recap_fidelity: does it restate the items plainly, without adding hype or new claims?
+- poll_cta: is there a simple reason to tap or reply?
+quality_score = your overall judgement.
+Respond strictly with JSON:
+{{"quality_score": <number>, "clarity": <number>, "recap_fidelity": <number>, "poll_cta": <number>, "notes": "<one sentence>"}}
+"""
+    try:
+        data = llm_client.generate_json(prompt, temperature=0.2, timeout=60.0, purpose="quality_judge_brief",
+                                        required_keys=("quality_score", "clarity", "recap_fidelity", "poll_cta"))
+        clamp = lambda v: round(max(0.0, min(10.0, float(v))), 2)  # noqa: E731
+        return {"score": clamp(data["quality_score"]), "hook_strength": clamp(data["clarity"]),
+                "technical_depth": clamp(data["recap_fidelity"]), "retention_pacing": clamp(data["clarity"]),
+                "debate_cta": clamp(data["poll_cta"]), "notes": "daily brief rubric: " + str(data.get("notes", ""))}
+    except (llm_client.LLMError, llm_client.LLMUnavailable, ValueError, TypeError) as e:
+        logger.warning("[Quality Judge] brief judge failed (%s); failing closed.", e)
+        return {"score": 0.0, "hook_strength": 0.0, "technical_depth": 0.0, "retention_pacing": 0.0,
+                "debate_cta": 0.0, "notes": f"Quality judge unavailable ({e}); blocked (fail closed)."}
+
+
 def judge_content_super_quality(
     post_record: Dict[str, Any],
     format_type: str = "post"
@@ -567,6 +601,8 @@ def judge_content_super_quality(
     full_text = f"{headline}\n{hook}\n{body}\n{cta}"
 
     from src import llm_client
+    if llm_client.is_configured() and post_record.get("deck_type") == "daily_brief":
+        return _judge_daily_brief(headline, hook, body, cta)
     if llm_client.is_configured():
         prompt = f"""You are a demanding short-form editor for an AI news channel (format: {format_type}).
 Judge this copy as a viewer scrolling a feed would. Do not reward buzzwords.

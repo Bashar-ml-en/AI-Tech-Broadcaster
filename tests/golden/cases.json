@@ -68,6 +68,11 @@
       "id": "2026-12-08-vllm-credited-to-nvidia",
       "incident": "Reel 10721 (vLLM v0.35.0 release) was captioned 'NVIDIA vLLM' because the word 'Blackwell' matched the NVIDIA theme; the Story brief 10722 recapping it was then blocked by the fact judge for that false credit.",
       "test": "tests/test_lab_attribution.py::test_hardware_word_never_credits_nvidia"
+    },
+    {
+      "id": "2026-12-08-story-brief-false-block",
+      "incident": "Daily Story brief 10722 was blocked: the fact judge saw only one-line summaries (not the reels it recaps), the quality judge applied the reel rubric (Depth 5) to a 4-frame recap, and the blocked brief was re-rendered every 15 minutes.",
+      "test": "tests/test_story_brief_gate.py::test_brief_is_gated_on_the_recapped_reels_with_the_story_rubric"
     }
   ]
 }

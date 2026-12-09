@@ -73,14 +73,32 @@ def todays_items(now: Optional[float] = None, limit: int = 4) -> List[Dict[str, 
             payload = {}
         score = float(((payload.get("curation") or {}).get("total")) or 0)
         from src.persona_manager import detect_persona
+        brief = payload.get("brief") or {}
+        # The plain-language verdict reads better in a 2-second Story frame than the reel's hook,
+        # which may lean on jargon (10722: "Qwen4Exp Blackwell FP8 QSA").
+        plain = str(brief.get("send_line") or "").strip()
         items.append({
             "post_id": r["id"], "format": r["format_type"], "title": r["headline"],
-            "summary": _trim_words(r["hook_narration"] or r["body_narration"] or r["headline"]),
+            "summary": _trim_words(plain or r["hook_narration"] or r["body_narration"] or r["headline"]),
+            "verified_text": _verified_text(r, brief),
             "lab": detect_persona(r["headline"], r["source_url"]).get("lab", "AI"),
             "source_url": r["source_url"], "question": r["call_to_action"] or "", "score": score,
         })
     items.sort(key=lambda x: x["score"], reverse=True)
     return items[:limit]
+
+
+def _verified_text(row: Any, brief: Dict[str, Any]) -> str:
+    """Everything the recapped reel said, which already passed the quality gate. The brief only
+    restates it, so this is what the brief's own fact check must compare against."""
+    from src.source_engine import publisher_for_url
+    parts = [row["headline"], row["hook_narration"], row["body_narration"], row["call_to_action"],
+             brief.get("send_line"), brief.get("proof_text"), " ".join(brief.get("on_screen_points") or [])]
+    pub = publisher_for_url(row["source_url"] or "")
+    if pub:
+        parts.append(f"Publisher: {pub}")
+    parts.append(f"Source: {row['source_url']}")
+    return "\n".join(str(p) for p in parts if p)
 
 
 def _poll_for(item: Dict[str, Any]) -> Dict[str, str]:
@@ -126,6 +144,7 @@ def run_daily_brief(now: Optional[float] = None) -> Dict[str, Any]:
         top = brief["items"][0]
         title = f"AI Daily Brief: {top['title']}"
         summaries = " ".join(i["summary"] for i in brief["items"])
+        verified = "\n\n".join(i.get("verified_text") or i["summary"] for i in brief["items"])
         captions = write_captions(
             {"title": title, "hook": top["summary"], "mechanism": "", "implication": "",
              "proof": "", "question": brief["poll"]["question"], "send_line": ""},
@@ -142,7 +161,7 @@ def run_daily_brief(now: Optional[float] = None) -> Dict[str, Any]:
         res = pipeline._evaluate_and_dispatch_asset(
             post_id=post_id, source_url=source_url, headline=title, format_type="story",
             hook=top["summary"], body=summaries, cta=brief["cta"], captions=captions,
-            media_refs=media_refs, source_text=summaries, target_chats=[],
+            media_refs=media_refs, source_text=verified, target_chats=[], deck_type="daily_brief",
         )
         return {"status": (res or {}).get("overall", "unknown"), "post_id": post_id, "frames": len(frames)}
     except Exception as exc:
