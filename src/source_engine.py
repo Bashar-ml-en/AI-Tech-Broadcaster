@@ -264,6 +264,14 @@ def publisher_for_url(url: str) -> Optional[str]:
         return None
     host = (parsed.netloc or "").lower().removeprefix("www.")
     first = (parsed.path or "/").strip("/").split("/")[0].lower()
+    if host == "github.com":
+        # A tracked repo's releases belong to that project (github.com/vllm-project/vllm -> vLLM),
+        # never to a company whose hardware the release notes mention.
+        repo = "/".join((parsed.path or "/").strip("/").split("/")[:2]).lower()
+        for s in SOURCES:
+            if s.kind == "gh_releases" and f"github.com/{repo}/" in s.url.lower():
+                return s.org
+        return None
     if host == "huggingface.co":
         for s in SOURCES:
             if s.kind == "hf_org":

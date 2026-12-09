@@ -126,6 +126,29 @@ SHARED_THEME_LABS = {
 }
 
 
+# Platform/hardware words name a THEME but not the maker: a vLLM release "with Blackwell support"
+# is not an NVIDIA release. These never decide the lab credited in captions.
+PLATFORM_KEYWORDS = {"cuda", "blackwell", "rubin", "dgx", "tpu", "azure", "pytorch", "android",
+                     "vertex ai", "google cloud"}
+
+
+def _publisher_in(*texts: str) -> Optional[str]:
+    """The maker behind the first source URL in the texts, from our own verified source list."""
+    try:
+        from src.source_engine import SOURCES, publisher_for_url
+    except Exception:  # noqa: BLE001
+        return None
+    # Only makers (labs, projects, research groups) are credited; a press or community source
+    # reports on someone else's work.
+    makers = {src.org for src in SOURCES if src.category not in ("press", "community")}
+    for t in texts:
+        for m in re.finditer(r"https?://[^\s)\]>\"']+", t or ""):
+            pub = publisher_for_url(m.group(0))
+            if pub and pub in makers:
+                return pub
+    return None
+
+
 def _has_word(haystack: str, kw: str) -> bool:
     # A version number may follow straight on ("qwen3", "llama4"); other letters may not ("metal").
     return bool(re.search(r"\b" + re.escape(kw.lower()) + r"(?![a-z])", haystack))
@@ -192,6 +215,9 @@ def detect_persona(text: str, context: str = "") -> Dict[str, Any]:
     if by_domain:
         return _finalize(PERSONA_REGISTRY.get(by_domain.get("theme"), PERSONA_REGISTRY["default"]),
                          by_domain.get("lab"))
+    # Our verified source list names the publisher (vLLM, TechCrunch, Ollama...): that is who gets
+    # credited. Keywords below only choose the visual theme.
+    publisher = _publisher_in(context, text)
     primary = (text or "").lower()
     secondary = (context or "").lower()
     order = ["deepmind", "anthropic", "openai", "nvidia", "meta", "deepseek", "xai", "microsoft", "google"]
@@ -201,11 +227,16 @@ def detect_persona(text: str, context: str = "") -> Dict[str, Any]:
         for tid in order:
             hit = next((kw for kw in PERSONA_REGISTRY[tid]["keywords"] if _has_word(haystack, kw)), None)
             if hit:
+                if publisher:
+                    return _finalize(PERSONA_REGISTRY[tid], publisher)
                 if tid == "deepseek" and hit != "deepseek":
                     # The open-weights theme is shared: credit the lab that actually matched.
                     return _finalize(PERSONA_REGISTRY[tid], SHARED_THEME_LABS.get(hit, PERSONA_REGISTRY["default"]["lab"]))
+                if hit in PLATFORM_KEYWORDS:
+                    # A platform word alone names no maker: keep the look, credit no company.
+                    return _finalize(PERSONA_REGISTRY[tid], PERSONA_REGISTRY["default"]["lab"])
                 return _finalize(PERSONA_REGISTRY[tid])
-    return _finalize(PERSONA_REGISTRY["default"])
+    return _finalize(PERSONA_REGISTRY["default"], publisher)
 
 
 get_persona = detect_persona
